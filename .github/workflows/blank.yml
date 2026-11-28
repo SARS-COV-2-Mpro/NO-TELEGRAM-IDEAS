@@ -219,9 +219,9 @@ jobs:
           
           // Shared Proxy URL base
           const PROXY_BASE = "https://6uavkdheat.apps.bot-hosting.cloud";
-          const BINANCE_FAPI = PROXY_BASE;
-          const BINANCE_SPOT = PROXY_BASE;
-          const BYBIT_V5 = PROXY_BASE;
+          const BINANCE_FAPI = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
+          const BINANCE_SPOT = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
+          const BYBIT_V5 = "https://6uavkdheat.apps.bot-hosting.cloud";
           
           const MIN_TF_ALIGN=(Number(process.env.MIN_TF_ALIGN||"0.60"));
           let TF_WEIGHTS={}; try{ TF_WEIGHTS=JSON.parse(process.env.TF_WEIGHTS||"{}"); }catch{ TF_WEIGHTS={}; }
