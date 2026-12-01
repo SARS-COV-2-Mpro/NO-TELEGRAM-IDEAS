@@ -938,7 +938,7 @@ jobs:
               }, 15000);
             }
             let toSave = state;
-            let etag = persist.etag || null;
+            let etag = null;
             for (let attempt = 0; attempt <= retries; attempt++) {
               log("DEBUG: saveState attempt", attempt, "etag?", !!etag, "pending=", (toSave.pending||[]).length);
               const r = await patch(mkFiles(toSave), etag);
@@ -1550,7 +1550,7 @@ jobs:
                 const pLong_lcb = wilsonLCB(pLong, nL, WILSON_Z);
                 const pShort_lcb = wilsonLCB(pShort, nS, WILSON_Z);
                 const atr_bps = Math.round(cand.vol_1h_pct * 100);
-                const MAX_SL_BPS = 80;
+                const MAX_SL_BPS = 200;
                 let candLong = null, candShort = null;
                 if (DIRECTION !== "short") {
                   let tp = Math.round(atr_bps * LONG_BOUNCE_TP_ATR);
