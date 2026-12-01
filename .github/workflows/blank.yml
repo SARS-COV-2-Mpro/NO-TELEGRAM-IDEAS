@@ -296,8 +296,6 @@ jobs:
           const DUAL_BREACH_MIN_MULT = 0.35;
           const DUAL_BREACH_HARD_GATE = 0.35;
           const SHORTLIST_N = 10;
-          const ANALYSIS_N = 5;
-          
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -1894,13 +1892,8 @@ jobs:
               }
             }
             log(`📋 Shortlisted ${top10Pool.length}/${SHORTLIST_N} candidates for Shadow/Whipsaw analysis`);
-            // ========== STAGE 3.5a.2: NARROW 10 -> TOP 5 BEFORE ANALYSIS ==========
-            top10Pool.sort((a, b) => b.confidence - a.confidence);
-            const analysisPool = top10Pool.slice(0, ANALYSIS_N);
-            log(`🔬 Narrowed to top ${analysisPool.length}/${ANALYSIS_N} for Shadow/Whipsaw analysis`);
-
             
-            // ========== STAGE 3.5b: SHADOW DOMINANCE + DUAL-BREACH SCAN (ONLY ON ANALYSIS POOL) ★ NEW ========== for (const cand of analysisPool) {
+            // ========== STAGE 3.5b: SHADOW DOMINANCE + DUAL-BREACH SCAN (ONLY ON SHORTLIST) ★ NEW ==========
             for (const cand of top10Pool) {
               try {
                 const [shadow30m, dualBreach30m] = await Promise.all([
@@ -1944,15 +1937,14 @@ jobs:
             }
             
             // ========== STAGE 3.5c: RE-RANK SHORTLIST BY NEW SCORE ★ NEW ==========
-            analysisPool.sort((a, b) => b.confidence - a.confidence);
+            top10Pool.sort((a, b) => b.confidence - a.confidence);
             log(`🌓 Re-ranked shortlist by Shadow+Whipsaw blended score`);
             
             // ========== FINAL SELECTION — NOW FROM RE-RANKED TOP 10 (same dedup logic as before) ==========
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             
             const selected = [];
-            for (const cand of analysisPool) {
-
+            for (const cand of top10Pool) {
               if (selected.length >= TARGET_TOP_N) break;
               
               // Simple diversity: don't pick same base twice
@@ -1965,7 +1957,7 @@ jobs:
             // Fill remaining slots if needed
             if (selected.length < TARGET_TOP_N) {
               const haveSyms = new Set(selected.map(s => s.symbol));
-              for (const c of analysisPool) {
+              for (const c of top10Pool) {
                 if (selected.length >= TARGET_TOP_N) break;
                 if (!haveSyms.has(c.symbol)) {
                   selected.push(c);
