@@ -1893,7 +1893,12 @@ jobs:
                 if (!haveSyms.has(c.symbol)) { top10Pool.push(c); haveSyms.add(c.symbol); }
               }
             }
-            log(`📋 Shortlisted ${top10Pool.length}/${SHORTLIST_N} candidates for Shadow/Whipsaw analysis`);  // ========== STAGE 3.5a.2: NARROW 10 -> TOP 5 BEFORE ANALYSIS ========== top10Pool.sort((a, b) => b.confidence - a.confidence); const analysisPool = top10Pool.slice(0, ANALYSIS_N); log(`🔬 Narrowed to top ${analysisPool.length}/${ANALYSIS_N} for Shadow/Whipsaw analysis`);
+            log(`📋 Shortlisted ${top10Pool.length}/${SHORTLIST_N} candidates for Shadow/Whipsaw analysis`);
+            // ========== STAGE 3.5a.2: NARROW 10 -> TOP 5 BEFORE ANALYSIS ==========
+            top10Pool.sort((a, b) => b.confidence - a.confidence);
+            const analysisPool = top10Pool.slice(0, ANALYSIS_N);
+            log(`🔬 Narrowed to top ${analysisPool.length}/${ANALYSIS_N} for Shadow/Whipsaw analysis`);
+
             
             // ========== STAGE 3.5b: SHADOW DOMINANCE + DUAL-BREACH SCAN (ONLY ON ANALYSIS POOL) ★ NEW ========== for (const cand of analysisPool) {
             for (const cand of top10Pool) {
