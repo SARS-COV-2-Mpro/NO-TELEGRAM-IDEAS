@@ -295,7 +295,9 @@ jobs:
           const DUAL_BREACH_SENSITIVITY = 2.5;
           const DUAL_BREACH_MIN_MULT = 0.35;
           const DUAL_BREACH_HARD_GATE = 0.35;
-          const SHORTLIST_N = 5;
+          const SHORTLIST_N = 10;
+          const ANALYSIS_N = 5;
+          
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -1891,7 +1893,7 @@ jobs:
                 if (!haveSyms.has(c.symbol)) { top10Pool.push(c); haveSyms.add(c.symbol); }
               }
             }
-            log(`📋 Shortlisted ${top10Pool.length}/${SHORTLIST_N} candidates for Shadow/Whipsaw analysis`);
+            log(`📋 Shortlisted ${top10Pool.length}/${SHORTLIST_N} candidates for Shadow/Whipsaw analysis`);  // ========== STAGE 3.5a.2: NARROW 10 -> TOP 5 BEFORE ANALYSIS ========== top10Pool.sort((a, b) => b.confidence - a.confidence); const analysisPool = top10Pool.slice(0, ANALYSIS_N); log(`🔬 Narrowed to top ${analysisPool.length}/${ANALYSIS_N} for Shadow/Whipsaw analysis`);
             
             // ========== STAGE 3.5b: SHADOW DOMINANCE + DUAL-BREACH SCAN (ONLY ON SHORTLIST) ★ NEW ==========
             for (const cand of top10Pool) {
@@ -1937,7 +1939,7 @@ jobs:
             }
             
             // ========== STAGE 3.5c: RE-RANK SHORTLIST BY NEW SCORE ★ NEW ==========
-            top10Pool.sort((a, b) => b.confidence - a.confidence);
+            analysisPool.sort((a, b) => b.confidence - a.confidence);
             log(`🌓 Re-ranked shortlist by Shadow+Whipsaw blended score`);
             
             // ========== FINAL SELECTION — NOW FROM RE-RANKED TOP 10 (same dedup logic as before) ==========
