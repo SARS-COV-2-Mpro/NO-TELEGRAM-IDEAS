@@ -1551,6 +1551,11 @@ jobs:
                 const pShort_lcb = wilsonLCB(pShort, nS, WILSON_Z);
                 const atr_bps = Math.round(cand.vol_1h_pct * 100);
                 const MAX_SL_BPS = 135;
+                // BAN: Skip any coin whose volatility is too high for our fixed SL ceiling
+                if (cand.vol_1h_pct > 2.5) {
+                  console.log(`SKIP: ${cand.symbol} vol1h=${cand.vol_1h_pct}% exceeds 2.5% safety threshold (would need sl>${Math.round(cand.vol_1h_pct*60)}bps)`);
+                     continue;
+                }
                 let candLong = null, candShort = null;
                 if (DIRECTION !== "short") {
                   let tp = Math.round(atr_bps * LONG_BOUNCE_TP_ATR);
