@@ -9,7 +9,7 @@ permissions:
 jobs:
   a3:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - name: 🛡️ Guard - cancel if another A3 is running
         id: guard
