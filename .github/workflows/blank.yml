@@ -1,4 +1,4 @@
-name: Ideas Pusher (Shared Universe & 5M Long-Only)
+name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
 on:
   repository_dispatch:
     types: [run_B]
@@ -23,7 +23,7 @@ jobs:
       BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
       BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
       MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
-      TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price target
+      TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price benchmark
       MIN_TRADES_5M: "15"
     steps:
       - name: Setup Node 20
@@ -44,7 +44,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-long-only/6.0.0";
+          const UA = "gh-actions-buyer-incline/7.0.0";
           const BYBIT_PROXY = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
           const BINANCE_PROXY = (process.env.BINANCE_PROXY || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet").replace(/\/+$/, "");
 
@@ -148,7 +148,6 @@ jobs:
             }
 
             if (binanceSymbols.size === 0) {
-              log("⚠️ Falling back to Binance 24hr ticker list...");
               try {
                 const bTickers = await getBinanceJSON("/fapi/v1/ticker/24hr");
                 if (Array.isArray(bTickers)) {
@@ -212,9 +211,9 @@ jobs:
             }
           }
 
-          async function filterBy2hVolatility(candidates) {
-            const toScan = candidates.slice(0, 80);
-            log(`🔍 Evaluating 2h high/low range on top ${toScan.length} liquid shared symbols...`);
+          async function filterTop20By2hVolatility(candidates) {
+            const toScan = candidates.slice(0, 60);
+            log(`🔍 Evaluating 2h high/low range to extract TOP 20 qualified coins...`);
             const qualified = [];
             const BATCH = 12;
 
@@ -233,12 +232,14 @@ jobs:
               await sleep(120);
             }
 
-            log(`✅ ${qualified.length} shared symbols passed 2-hour range filter (>= ${MIN_2H_RANGE_PCT}%).`);
-            return qualified;
+            // Select Top 20 qualified coins
+            const top20 = qualified.slice(0, 20);
+            log(`✅ Extracted TOP ${top20.length} shared coins with 2h range >= ${MIN_2H_RANGE_PCT}%.`);
+            return top20;
           }
 
-          // ---------- Step 3: 5M Trade Concentration & Proximity Scoring (LONG ONLY) ----------
-          async function score5mAbsorption(symbol, range2h) {
+          // ---------- Step 3: Deep 5M Inspection (Absorption + Buyer Incline) ----------
+          async function inspect5mTradeFlow(symbol, range2h) {
             try {
               const res = await getBybitJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list)) return null;
@@ -250,75 +251,83 @@ jobs:
               if (trades5m.length < MIN_TRADES_5M) return null;
 
               const totalTrades = trades5m.length;
-              const sellPriceMap = new Map();
-              const buyPriceMap = new Map();
+              const priceClusterMap = new Map();
+
+              let buyTradesCount = 0;
+              let sellTradesCount = 0;
+              let buyVolumeUSD = 0;
+              let sellVolumeUSD = 0;
 
               for (const t of trades5m) {
                 const px = String(t.price);
+                const size = +t.size || 0;
+                const notional = (+t.price || 0) * size;
                 const side = String(t.side).toLowerCase();
 
-                if (side === "sell") {
-                  sellPriceMap.set(px, (sellPriceMap.get(px) || 0) + 1);
-                } else if (side === "buy") {
-                  buyPriceMap.set(px, (buyPriceMap.get(px) || 0) + 1);
+                priceClusterMap.set(px, (priceClusterMap.get(px) || 0) + 1);
+
+                if (side === "buy") {
+                  buyTradesCount++;
+                  buyVolumeUSD += notional;
+                } else {
+                  sellTradesCount++;
+                  sellVolumeUSD += notional;
                 }
               }
 
-              let maxSellPrice = null;
-              let maxSellCount = 0;
-              for (const [px, count] of sellPriceMap.entries()) {
-                if (count > maxSellCount) {
-                  maxSellCount = count;
-                  maxSellPrice = px;
+              // 1. Highest Same-Price Trade Cluster
+              let dominantPrice = null;
+              let maxSamePriceCount = 0;
+              for (const [px, count] of priceClusterMap.entries()) {
+                if (count > maxSamePriceCount) {
+                  maxSamePriceCount = count;
+                  dominantPrice = +px;
                 }
               }
 
-              let maxBuyPrice = null;
-              let maxBuyCount = 0;
-              for (const [px, count] of buyPriceMap.entries()) {
-                if (count > maxBuyCount) {
-                  maxBuyCount = count;
-                  maxBuyPrice = px;
-                }
-              }
+              const clusterRatio = maxSamePriceCount / totalTrades;
+              const proximityPct = (clusterRatio / TARGET_ABSORPTION_RATIO) * 100;
 
-              const sellRatio = maxSellCount / totalTrades;
-              const buyRatio = maxBuyCount / totalTrades;
+              // 2. Buyer Incline Calculation (Count ratio & Volume ratio)
+              const totalVolumeUSD = buyVolumeUSD + sellVolumeUSD;
+              const buyCountRatio = totalTrades > 0 ? (buyTradesCount / totalTrades) : 0.5;
+              const buyVolRatio = totalVolumeUSD > 0 ? (buyVolumeUSD / totalVolumeUSD) : 0.5;
 
-              // Find the price level with the highest cluster of same-price trades
-              let dominantPrice = 0;
-              let bestRatio = 0;
-              let color = "";
+              // Combined Buyer Incline Index (0.0 to 1.0)
+              const overallBuyIncline = (buyVolRatio * 0.6) + (buyCountRatio * 0.4);
+              const buyInclinePct = +(overallBuyIncline * 100).toFixed(1);
 
-              if (sellRatio >= buyRatio) {
-                dominantPrice = +maxSellPrice;
-                bestRatio = sellRatio;
-                color = "RED (Sell)";
+              // 3. Dynamic Weighting:
+              // If traders incline to buy (> 50%), calculate buyer inclination boost.
+              // "Slightly incline" (51% - 75%) gives steady accumulation bonus.
+              let buyerMultiplier = 1.0;
+              let buyerBonus = 0;
+
+              if (overallBuyIncline > 0.50) {
+                const excessBuy = (overallBuyIncline - 0.50); // 0.0 to 0.50
+                buyerMultiplier = 1.0 + (excessBuy * 2.0);    // 1.0x to 2.0x multiplier!
+                buyerBonus = excessBuy * 50;                  // 0 to 25 additive points
               } else {
-                dominantPrice = +maxBuyPrice;
-                bestRatio = buyRatio;
-                color = "GREEN (Buy)";
+                // If sellers dominate heavily, slightly discount
+                buyerMultiplier = 0.85;
               }
 
-              // STRICTLY LONG ONLY IN ANY CASE
-              const side = "long";
-
-              // Proximity relative to 75% target
-              const proximityPct = (bestRatio / TARGET_ABSORPTION_RATIO) * 100;
-
-              // Pure Absorption Scoring: Proximity drives 100% of rank
-              const score = proximityPct + (range2h * 0.01);
+              // Final Combined Score: Proximity combined with Buyer Inclination
+              const combinedScore = (proximityPct * buyerMultiplier) + buyerBonus + (range2h * 0.01);
 
               return {
                 symbol,
-                side,
+                side: "long", // ALWAYS LONG
                 dominantPrice,
-                ratio: bestRatio,
-                color,
-                totalTrades5m: totalTrades,
-                range2h,
+                clusterRatio,
                 proximityPct,
-                score
+                totalTrades5m: totalTrades,
+                buyTradesCount,
+                sellTradesCount,
+                buyInclinePct,
+                buyerMultiplier,
+                range2h,
+                score: combinedScore
               };
             } catch {
               return null;
@@ -331,39 +340,36 @@ jobs:
             const now = Date.now();
 
             const sharedUniverse = await fetchSharedUniverse();
-            const qualified = await filterBy2hVolatility(sharedUniverse);
+            const top20Coins = await filterTop20By2hVolatility(sharedUniverse);
 
-            const eligible = qualified.filter(c => {
+            const eligible = top20Coins.filter(c => {
               const last = cooldowns[c.symbol] || 0;
               return (now - last) >= COOLDOWN_MS;
             });
 
-            log(`🔍 Scoring trade concentration on ${eligible.length} eligible shared coins (MODE: STRICTLY LONG ONLY)...`);
+            log(`🔍 Checking TOP ${eligible.length} candidate coins for 5M buyer incline & price proximity...`);
 
-            const scoredCoins = [];
-            const BATCH_SIZE = 10;
-
-            for (let i = 0; i < eligible.length; i += BATCH_SIZE) {
-              const batch = eligible.slice(i, i + BATCH_SIZE);
-              const batchResults = await Promise.all(batch.map(c => score5mAbsorption(c.symbol, c.range2h)));
-
-              for (const r of batchResults) {
-                if (r && r.dominantPrice > 0) {
-                  scoredCoins.push(r);
-                }
+            const analyzed = [];
+            for (const c of eligible) {
+              const res = await inspect5mTradeFlow(c.symbol, c.range2h);
+              if (res && res.dominantPrice > 0) {
+                analyzed.push(res);
               }
-              await sleep(150);
+              await sleep(120);
             }
 
-            // Rank strictly by highest same-price trade concentration
-            scoredCoins.sort((a, b) => b.score - a.score);
+            // Rank by combined score (Proximity * Buyer Incline Weight)
+            analyzed.sort((a, b) => b.score - a.score);
 
-            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates (ALL LONG):`);
-            scoredCoins.slice(0, 8).forEach((c, idx) => {
-              log(`   ${idx + 1}. ${c.symbol} | LONG | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
+            log(`🏆 Evaluated Top Candidates (Ranked by Proximity + Buyer Incline):`);
+            analyzed.slice(0, 10).forEach((c, idx) => {
+              const inclineTag = c.buyInclinePct >= 50.0 
+                ? `🔥 BUY INCLINE: ${c.buyInclinePct}% (x${c.buyerMultiplier.toFixed(2)})` 
+                : `❄️ Sell Heavy: ${c.buyInclinePct}%`;
+              log(`   ${idx + 1}. ${c.symbol} | LONG | ClusterRatio: ${(c.clusterRatio * 100).toFixed(1)}% | Proximity: ${c.proximityPct.toFixed(1)}% | ${inclineTag} | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
             });
 
-            const selected = scoredCoins.slice(0, TOP_N);
+            const selected = analyzed.slice(0, TOP_N);
             const ideas = [];
 
             for (let i = 0; i < selected.length; i++) {
@@ -375,15 +381,15 @@ jobs:
               const tpF = tpBps / 10000;
               const slF = slBps / 10000;
 
-              // Strictly LONG exits
+              // Strictly LONG Exits
               const tpAbs = entryMid * (1 + tpF);
               const slAbs = entryMid * (1 - slF);
 
-              const confidence = Math.min(100, Math.round(r.proximityPct));
+              const confidence = Math.min(100, Math.round(r.proximityPct * (r.buyerMultiplier >= 1.0 ? 1.15 : 1.0)));
 
               ideas.push({
                 idea_id: uuidv4(),
-                client_order_id: `abs_${r.symbol.toLowerCase()}_${Date.now().toString().slice(-6)}`,
+                client_order_id: `long_${r.symbol.toLowerCase()}_${Date.now().toString().slice(-6)}`,
                 symbol: r.symbol.replace("USDT", ""),
                 symbol_full: r.symbol,
                 quote: "USDT",
@@ -399,24 +405,24 @@ jobs:
                 tp_bps: tpBps,
                 sl_bps: slBps,
                 rrr: +(tpBps / slBps).toFixed(2),
-                exp_lcb_bps: 40,
-                ev_bps: 45,
+                exp_lcb_bps: 45,
+                ev_bps: 50,
                 cost_bps: 10,
-                p_win: +(r.ratio).toFixed(3),
-                p_lcb: +(r.ratio).toFixed(3),
-                p_raw: +(r.ratio).toFixed(3),
-                calib_key: `side:long|strategy:5m_long_only`,
-                regime: "directional",
+                p_win: +(r.clusterRatio).toFixed(3),
+                p_lcb: +(r.clusterRatio).toFixed(3),
+                p_raw: +(r.clusterRatio).toFixed(3),
+                calib_key: `side:long|strategy:5m_buyer_incline`,
+                regime: "buyer_incline",
                 ttl_sec: 1800,
                 size_bps: 50,
                 confidence: confidence,
                 reasons: [
-                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 70 },
-                  { factor: "Same_Price_Ratio", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 20 },
-                  { factor: "Side_Selection", value: "FORCED_LONG", contribution: 10 }
+                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 50 },
+                  { factor: "Buyer_Incline_5m", value: `${r.buyInclinePct}%`, contribution: 35 },
+                  { factor: "Same_Price_Ratio", value: `${(r.clusterRatio * 100).toFixed(1)}%`, contribution: 15 }
                 ],
                 reasons_text: [
-                  `5m Concentration: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} -> LONG (Proximity: ${r.proximityPct.toFixed(1)}%)`
+                  `5m Incline: ${(r.clusterRatio * 100).toFixed(1)}% same-price trades at ${r.dominantPrice} with ${r.buyInclinePct}% buyer incline (Multiplier: ${r.buyerMultiplier.toFixed(2)}x) -> LONG`
                 ]
               });
 
@@ -431,10 +437,10 @@ jobs:
               source: "external_pusher",
               meta: {
                 origin: "github_actions",
-                strategy: "binance-bybit-shared-5m-long-only",
+                strategy: "top20-5m-buyer-incline-long-only",
                 exchange: "bybit_linear",
                 shared_with: "binance_futures",
-                direction_policy: "long_only",
+                direction_policy: "strictly_long",
                 min_2h_range_pct: MIN_2H_RANGE_PCT,
                 target_absorption_pct: TARGET_ABSORPTION_PCT,
                 ideas_count: ideas.length
@@ -443,7 +449,7 @@ jobs:
               ideas: ideas
             };
 
-            log(`📤 Pushing ${ideas.length} LONG-ONLY ideas to Worker: ${PUSH_URL}`);
+            log(`📤 Pushing ${ideas.length} weighted LONG-ONLY ideas to Worker: ${PUSH_URL}`);
 
             const resp = await fetchWithTimeout(PUSH_URL, {
               method: "POST",
