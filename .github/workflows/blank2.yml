@@ -1,3 +1,4 @@
+0
 name: Ideas Pusher (5-Min Live Monitor & Long-Only)
 on:
   repository_dispatch:
