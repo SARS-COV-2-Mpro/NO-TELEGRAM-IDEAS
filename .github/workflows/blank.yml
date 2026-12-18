@@ -1,7 +1,7 @@
-name: Ideas Pusher (BYBIT 2H Range & 5M Absorption Proxy)
+name: Ideas Pusher (Shared Universe & 5M Absorption)
 on:
   repository_dispatch:
-    types: [run_B]
+    types: [run_X]
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -21,9 +21,10 @@ jobs:
       TOP_N: ${{ vars.TOP_N }}
       NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
       BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
+      BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
       MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
-      TARGET_ABSORPTION_PCT: "75.0" # 75% same-price benchmark
-      MIN_TRADES_5M: "15" # Minimum trades in 5 minutes
+      TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price target
+      MIN_TRADES_5M: "15" # Minimum trades in 5m
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -43,13 +44,9 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-absorption-proxy/3.0.0";
-          const PROXY_BASE = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
-          const BYBIT_ENDPOINTS = [
-            PROXY_BASE,
-            "https://api.bybit.com",
-            "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/mainnet"
-          ];
+          const UA = "gh-actions-absorption-shared/4.0.0";
+          const BYBIT_PROXY = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
+          const BINANCE_PROXY = (process.env.BINANCE_PROXY || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet").replace(/\/+$/, "");
 
           const PUSH_URL = process.env.WORKER_PUSH_URL || "";
           const PUSH_TOKEN = process.env.PUSH_TOKEN || "";
@@ -79,14 +76,23 @@ jobs:
             }
           }
 
-          async function getJSON(path) {
-            for (const base of BYBIT_ENDPOINTS) {
+          async function getBybitJSON(path) {
+            const endpoints = [BYBIT_PROXY, "https://api.bybit.com"];
+            for (const base of endpoints) {
               try {
-                const url = `${base}${path}`;
-                const r = await fetchWithTimeout(url, {}, 8000);
-                if (r?.ok) {
-                  return await r.json();
-                }
+                const r = await fetchWithTimeout(`${base}${path}`, {}, 8000);
+                if (r?.ok) return await r.json();
+              } catch {}
+            }
+            return null;
+          }
+
+          async function getBinanceJSON(path) {
+            const endpoints = [BINANCE_PROXY, "https://testnet.binancefuture.com", "https://fapi.binance.com"];
+            for (const base of endpoints) {
+              try {
+                const r = await fetchWithTimeout(`${base}${path}`, {}, 8000);
+                if (r?.ok) return await r.json();
               } catch {}
             }
             return null;
@@ -124,10 +130,75 @@ jobs:
             } catch {}
           }
 
-          // ---------- Step 1: Universe & 2H Volatility Filter (>= 2%) ----------
+          // ---------- Step 1: Fetch Shared Coins (Binance & Bybit) ----------
+          async function fetchSharedUniverse() {
+            log(`📡 Fetching Binance Futures universe via proxy (${BINANCE_PROXY})...`);
+            let binanceSymbols = new Set();
+            try {
+              const bData = await getBinanceJSON("/fapi/v1/exchangeInfo");
+              if (Array.isArray(bData?.symbols)) {
+                for (const s of bData.symbols) {
+                  if (s.quoteAsset === "USDT" && s.status === "TRADING") {
+                    binanceSymbols.add(s.symbol);
+                  }
+                }
+              }
+            } catch (e) {
+              log("⚠️ Binance exchangeInfo fetch error:", e?.message || e);
+            }
+
+            if (binanceSymbols.size === 0) {
+              log("⚠️ Falling back to Binance 24hr ticker list...");
+              try {
+                const bTickers = await getBinanceJSON("/fapi/v1/ticker/24hr");
+                if (Array.isArray(bTickers)) {
+                  for (const t of bTickers) {
+                    if (t.symbol.endsWith("USDT")) binanceSymbols.add(t.symbol);
+                  }
+                }
+              } catch {}
+            }
+
+            log(`✅ Binance USDT futures pairs found: ${binanceSymbols.size}`);
+
+            log(`📡 Fetching Bybit linear universe via proxy (${BYBIT_PROXY})...`);
+            const bybitData = await getBybitJSON("/v5/market/tickers?category=linear");
+            if (bybitData?.retCode !== 0 || !Array.isArray(bybitData?.result?.list)) {
+              log("❌ Failed to fetch Bybit tickers");
+              return [];
+            }
+
+            const shared = [];
+            for (const t of bybitData.result.list) {
+              if (!t.symbol.endsWith("USDT")) continue;
+              if (binanceSymbols.size > 0 && !binanceSymbols.has(t.symbol)) continue; // Must exist on Binance
+
+              const last = +t.lastPrice || 0;
+              const turnover24h = +t.turnover24h || 0;
+              const high24h = +t.highPrice24h || 0;
+              const low24h = +t.lowPrice24h || 0;
+
+              if (last <= 0 || turnover24h < 200000) continue;
+              if (low24h > 0 && ((high24h - low24h) / low24h) * 100 < MIN_2H_RANGE_PCT) continue;
+
+              shared.push({
+                symbol: t.symbol,
+                base: t.symbol.replace("USDT", ""),
+                quote: "USDT",
+                lastPrice: last,
+                turnover24h
+              });
+            }
+
+            shared.sort((a, b) => b.turnover24h - a.turnover24h);
+            log(`✅ Shared universe (Binance ∩ Bybit): ${shared.length} active USDT perpetuals.`);
+            return shared;
+          }
+
+          // ---------- Step 2: 2-Hour Range Filter (>= 2%) ----------
           async function get2hRangePct(symbol) {
             try {
-              const res = await getJSON(`/v5/market/kline?category=linear&symbol=${symbol}&interval=60&limit=2`);
+              const res = await getBybitJSON(`/v5/market/kline?category=linear&symbol=${symbol}&interval=60&limit=2`);
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list) || res.result.list.length < 2) return 0;
               const candles = res.result.list;
               const highs = candles.map(c => +c[2]);
@@ -141,38 +212,9 @@ jobs:
             }
           }
 
-          async function fetchUniverseWith2hVolatility() {
-            log(`📡 Fetching entire universe via proxy (${PROXY_BASE})...`);
-            const data = await getJSON("/v5/market/tickers?category=linear");
-            if (data?.retCode !== 0 || !Array.isArray(data?.result?.list)) {
-              log("❌ Failed to fetch tickers from Bybit via proxy");
-              return [];
-            }
-
-            const candidates = [];
-            for (const t of data.result.list) {
-              if (!t.symbol.endsWith("USDT")) continue;
-              const last = +t.lastPrice || 0;
-              const turnover24h = +t.turnover24h || 0;
-              const high24h = +t.highPrice24h || 0;
-              const low24h = +t.lowPrice24h || 0;
-
-              if (last <= 0 || turnover24h < 200000) continue;
-              if (low24h > 0 && ((high24h - low24h) / low24h) * 100 < MIN_2H_RANGE_PCT) continue;
-
-              candidates.push({
-                symbol: t.symbol,
-                base: t.symbol.replace("USDT", ""),
-                quote: "USDT",
-                lastPrice: last,
-                turnover24h
-              });
-            }
-
-            candidates.sort((a, b) => b.turnover24h - a.turnover24h);
+          async function filterBy2hVolatility(candidates) {
             const toScan = candidates.slice(0, 80);
-
-            log(`🔍 Evaluating 2h high/low range on top ${toScan.length} liquid symbols...`);
+            log(`🔍 Evaluating 2h high/low range on top ${toScan.length} liquid shared symbols...`);
             const qualified = [];
             const BATCH = 12;
 
@@ -191,14 +233,14 @@ jobs:
               await sleep(120);
             }
 
-            log(`✅ ${qualified.length} symbols passed 2-hour range filter (>= ${MIN_2H_RANGE_PCT}%).`);
+            log(`✅ ${qualified.length} shared symbols passed 2-hour range filter (>= ${MIN_2H_RANGE_PCT}%).`);
             return qualified;
           }
 
-          // ---------- Step 2: 5M Trade Concentration & Proximity Scoring ----------
+          // ---------- Step 3: 5M Trade Concentration & Pure Absorption Scoring ----------
           async function score5mAbsorption(symbol, range2h) {
             try {
-              const res = await getJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
+              const res = await getBybitJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list)) return null;
 
               const trades = res.result.list;
@@ -243,7 +285,9 @@ jobs:
               const sellRatio = maxSellCount / totalTrades;
               const buyRatio = maxBuyCount / totalTrades;
 
-              // Dominant side: Sells (Red) -> LONG | Buys (Green) -> SHORT
+              // Dominant side:
+              // Red Sells at same price -> LONG (absorption of sellers)
+              // Green Buys at same price -> SHORT (absorption of buyers)
               let side = "";
               let dominantPrice = 0;
               let bestRatio = 0;
@@ -261,10 +305,12 @@ jobs:
                 color = "GREEN (Buy)";
               }
 
-              // Proximity calculation relative to 75%
+              // Proximity relative to 75% target
               const proximityPct = (bestRatio / TARGET_ABSORPTION_RATIO) * 100;
-              // Total score combines proximity percentage and 2h volatility
-              const score = proximityPct + (range2h * 3);
+
+              // Pure Absorption Scoring:
+              // Proximity is 100% of the score. Range2h serves solely as a minor tiebreaker.
+              const score = proximityPct + (range2h * 0.01);
 
               return {
                 symbol,
@@ -287,13 +333,15 @@ jobs:
             const cooldowns = await loadGistCooldowns();
             const now = Date.now();
 
-            const universe = await fetchUniverseWith2hVolatility();
-            const eligible = universe.filter(c => {
+            const sharedUniverse = await fetchSharedUniverse();
+            const qualified = await filterBy2hVolatility(sharedUniverse);
+
+            const eligible = qualified.filter(c => {
               const last = cooldowns[c.symbol] || 0;
               return (now - last) >= COOLDOWN_MS;
             });
 
-            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible coins...`);
+            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible shared coins...`);
 
             const scoredCoins = [];
             const BATCH_SIZE = 10;
@@ -310,15 +358,14 @@ jobs:
               await sleep(150);
             }
 
-            // Rank all candidates by proximity score (highest first)
+            // Pure proximity sort (highest same-price trade concentration wins)
             scoredCoins.sort((a, b) => b.score - a.score);
 
-            log(`🏆 Evaluated ${scoredCoins.length} symbols. Top candidates:`);
+            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates (Ranked strictly by Absorption):`);
             scoredCoins.slice(0, 8).forEach((c, idx) => {
-              log(`   ${idx + 1}. ${c.symbol} | ${c.side.toUpperCase()} | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(1)}`);
+              log(`   ${idx + 1}. ${c.symbol} | ${c.side.toUpperCase()} | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
             });
 
-            // Select TOP_N ideas
             const selected = scoredCoins.slice(0, TOP_N);
             const ideas = [];
 
@@ -343,7 +390,7 @@ jobs:
                 symbol: r.symbol.replace("USDT", ""),
                 symbol_full: r.symbol,
                 quote: "USDT",
-                side: r.side,
+                side: r.side, // Long or Short strictly
                 rank: i + 1,
                 entry_policy: "smart_swing_limit",
                 entry_type: "limit",
@@ -367,9 +414,9 @@ jobs:
                 size_bps: 50,
                 confidence: confidence,
                 reasons: [
-                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 60 },
-                  { factor: "Same_Price_Ratio", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 25 },
-                  { factor: "Range_2h", value: `${r.range2h.toFixed(2)}%`, contribution: 15 }
+                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 70 },
+                  { factor: "Same_Price_Ratio", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 20 },
+                  { factor: "Shared_Binance_Bybit", value: "YES", contribution: 10 }
                 ],
                 reasons_text: [
                   `5m Absorption: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} (Proximity: ${r.proximityPct.toFixed(1)}%, 2hRange: ${r.range2h.toFixed(2)}%)`
@@ -387,9 +434,9 @@ jobs:
               source: "external_pusher",
               meta: {
                 origin: "github_actions",
-                strategy: "bybit-2h-range-5m-absorption-proxy",
+                strategy: "binance-bybit-shared-5m-absorption",
                 exchange: "bybit_linear",
-                proxy_used: PROXY_BASE,
+                shared_with: "binance_futures",
                 min_2h_range_pct: MIN_2H_RANGE_PCT,
                 target_absorption_pct: TARGET_ABSORPTION_PCT,
                 ideas_count: ideas.length
