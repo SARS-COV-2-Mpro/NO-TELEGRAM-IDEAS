@@ -1,4 +1,4 @@
-name: Ideas Pusher (Shared Universe & 5M Trade Direction)
+name: Ideas Pusher (Shared Universe & 5M Long-Only)
 on:
   repository_dispatch:
     types: [run_B]
@@ -25,7 +25,6 @@ jobs:
       MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
       TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price target
       MIN_TRADES_5M: "15"
-      INVERT_SIDE: "false" # false: RED->SHORT, GREEN->LONG | true: RED->LONG, GREEN->SHORT
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -45,7 +44,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-directional/5.0.0";
+          const UA = "gh-actions-long-only/6.0.0";
           const BYBIT_PROXY = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
           const BINANCE_PROXY = (process.env.BINANCE_PROXY || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet").replace(/\/+$/, "");
 
@@ -61,7 +60,6 @@ jobs:
           const TARGET_ABSORPTION_PCT = Number(process.env.TARGET_ABSORPTION_PCT || "75.0");
           const TARGET_ABSORPTION_RATIO = TARGET_ABSORPTION_PCT / 100.0;
           const MIN_TRADES_5M = Number(process.env.MIN_TRADES_5M || "15");
-          const INVERT_SIDE = (process.env.INVERT_SIDE || "false").toLowerCase() === "true";
           const COOLDOWN_MS = 25 * 60 * 1000;
 
           const log = (...a) => console.log("[gha]", ...a);
@@ -239,7 +237,7 @@ jobs:
             return qualified;
           }
 
-          // ---------- Step 3: 5M Trade Concentration & Proximity Scoring ----------
+          // ---------- Step 3: 5M Trade Concentration & Proximity Scoring (LONG ONLY) ----------
           async function score5mAbsorption(symbol, range2h) {
             try {
               const res = await getBybitJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
@@ -287,27 +285,23 @@ jobs:
               const sellRatio = maxSellCount / totalTrades;
               const buyRatio = maxBuyCount / totalTrades;
 
-              // Direction Selection:
-              // Standard Directional:
-              // RED (Sell) dominant -> SHORT
-              // GREEN (Buy) dominant -> LONG
-              // (Can be flipped using INVERT_SIDE env var)
-              let side = "";
+              // Find the price level with the highest cluster of same-price trades
               let dominantPrice = 0;
               let bestRatio = 0;
               let color = "";
 
               if (sellRatio >= buyRatio) {
-                side = INVERT_SIDE ? "long" : "short";
                 dominantPrice = +maxSellPrice;
                 bestRatio = sellRatio;
                 color = "RED (Sell)";
               } else {
-                side = INVERT_SIDE ? "short" : "long";
                 dominantPrice = +maxBuyPrice;
                 bestRatio = buyRatio;
                 color = "GREEN (Buy)";
               }
+
+              // STRICTLY LONG ONLY IN ANY CASE
+              const side = "long";
 
               // Proximity relative to 75% target
               const proximityPct = (bestRatio / TARGET_ABSORPTION_RATIO) * 100;
@@ -344,7 +338,7 @@ jobs:
               return (now - last) >= COOLDOWN_MS;
             });
 
-            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible shared coins (Mapping: RED->${INVERT_SIDE ? 'LONG' : 'SHORT'}, GREEN->${INVERT_SIDE ? 'SHORT' : 'LONG'})...`);
+            log(`🔍 Scoring trade concentration on ${eligible.length} eligible shared coins (MODE: STRICTLY LONG ONLY)...`);
 
             const scoredCoins = [];
             const BATCH_SIZE = 10;
@@ -361,12 +355,12 @@ jobs:
               await sleep(150);
             }
 
-            // Rank strictly by highest trade concentration
+            // Rank strictly by highest same-price trade concentration
             scoredCoins.sort((a, b) => b.score - a.score);
 
-            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates:`);
+            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates (ALL LONG):`);
             scoredCoins.slice(0, 8).forEach((c, idx) => {
-              log(`   ${idx + 1}. ${c.symbol} | ${c.side.toUpperCase()} | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
+              log(`   ${idx + 1}. ${c.symbol} | LONG | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
             });
 
             const selected = scoredCoins.slice(0, TOP_N);
@@ -381,9 +375,9 @@ jobs:
               const tpF = tpBps / 10000;
               const slF = slBps / 10000;
 
-              const isLong = r.side === "long";
-              const tpAbs = isLong ? entryMid * (1 + tpF) : entryMid * (1 - tpF);
-              const slAbs = isLong ? entryMid * (1 - slF) : entryMid * (1 + slF);
+              // Strictly LONG exits
+              const tpAbs = entryMid * (1 + tpF);
+              const slAbs = entryMid * (1 - slF);
 
               const confidence = Math.min(100, Math.round(r.proximityPct));
 
@@ -393,7 +387,7 @@ jobs:
                 symbol: r.symbol.replace("USDT", ""),
                 symbol_full: r.symbol,
                 quote: "USDT",
-                side: r.side,
+                side: "long", // FORCED LONG
                 rank: i + 1,
                 entry_policy: "smart_swing_limit",
                 entry_type: "limit",
@@ -411,7 +405,7 @@ jobs:
                 p_win: +(r.ratio).toFixed(3),
                 p_lcb: +(r.ratio).toFixed(3),
                 p_raw: +(r.ratio).toFixed(3),
-                calib_key: `side:${r.side}|strategy:5m_directional`,
+                calib_key: `side:long|strategy:5m_long_only`,
                 regime: "directional",
                 ttl_sec: 1800,
                 size_bps: 50,
@@ -419,10 +413,10 @@ jobs:
                 reasons: [
                   { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 70 },
                   { factor: "Same_Price_Ratio", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 20 },
-                  { factor: "Shared_Binance_Bybit", value: "YES", contribution: 10 }
+                  { factor: "Side_Selection", value: "FORCED_LONG", contribution: 10 }
                 ],
                 reasons_text: [
-                  `5m Directional: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} -> ${r.side.toUpperCase()} (Proximity: ${r.proximityPct.toFixed(1)}%)`
+                  `5m Concentration: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} -> LONG (Proximity: ${r.proximityPct.toFixed(1)}%)`
                 ]
               });
 
@@ -437,19 +431,19 @@ jobs:
               source: "external_pusher",
               meta: {
                 origin: "github_actions",
-                strategy: "binance-bybit-shared-5m-directional",
+                strategy: "binance-bybit-shared-5m-long-only",
                 exchange: "bybit_linear",
                 shared_with: "binance_futures",
+                direction_policy: "long_only",
                 min_2h_range_pct: MIN_2H_RANGE_PCT,
                 target_absorption_pct: TARGET_ABSORPTION_PCT,
-                inverted_direction: INVERT_SIDE,
                 ideas_count: ideas.length
               },
               top_n: ideas.length,
               ideas: ideas
             };
 
-            log(`📤 Pushing ${ideas.length} ideas to Worker: ${PUSH_URL}`);
+            log(`📤 Pushing ${ideas.length} LONG-ONLY ideas to Worker: ${PUSH_URL}`);
 
             const resp = await fetchWithTimeout(PUSH_URL, {
               method: "POST",
