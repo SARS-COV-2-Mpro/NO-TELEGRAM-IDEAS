@@ -1,7 +1,7 @@
 name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
 on:
   repository_dispatch:
-    types: [run_B]
+    types: [run_X]
   workflow_dispatch: {}
 permissions:
   contents: read
