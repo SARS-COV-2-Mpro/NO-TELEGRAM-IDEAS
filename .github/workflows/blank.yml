@@ -1,7 +1,7 @@
-name: Ideas Pusher (Shared Universe & 5M Absorption)
+name: Ideas Pusher (Shared Universe & 5M Trade Direction)
 on:
   repository_dispatch:
-    types: [run_X]
+    types: [run_B]
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -24,7 +24,8 @@ jobs:
       BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
       MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
       TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price target
-      MIN_TRADES_5M: "15" # Minimum trades in 5m
+      MIN_TRADES_5M: "15"
+      INVERT_SIDE: "false" # false: RED->SHORT, GREEN->LONG | true: RED->LONG, GREEN->SHORT
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -44,7 +45,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-absorption-shared/4.0.0";
+          const UA = "gh-actions-directional/5.0.0";
           const BYBIT_PROXY = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
           const BINANCE_PROXY = (process.env.BINANCE_PROXY || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet").replace(/\/+$/, "");
 
@@ -60,6 +61,7 @@ jobs:
           const TARGET_ABSORPTION_PCT = Number(process.env.TARGET_ABSORPTION_PCT || "75.0");
           const TARGET_ABSORPTION_RATIO = TARGET_ABSORPTION_PCT / 100.0;
           const MIN_TRADES_5M = Number(process.env.MIN_TRADES_5M || "15");
+          const INVERT_SIDE = (process.env.INVERT_SIDE || "false").toLowerCase() === "true";
           const COOLDOWN_MS = 25 * 60 * 1000;
 
           const log = (...a) => console.log("[gha]", ...a);
@@ -171,7 +173,7 @@ jobs:
             const shared = [];
             for (const t of bybitData.result.list) {
               if (!t.symbol.endsWith("USDT")) continue;
-              if (binanceSymbols.size > 0 && !binanceSymbols.has(t.symbol)) continue; // Must exist on Binance
+              if (binanceSymbols.size > 0 && !binanceSymbols.has(t.symbol)) continue;
 
               const last = +t.lastPrice || 0;
               const turnover24h = +t.turnover24h || 0;
@@ -237,7 +239,7 @@ jobs:
             return qualified;
           }
 
-          // ---------- Step 3: 5M Trade Concentration & Pure Absorption Scoring ----------
+          // ---------- Step 3: 5M Trade Concentration & Proximity Scoring ----------
           async function score5mAbsorption(symbol, range2h) {
             try {
               const res = await getBybitJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
@@ -285,21 +287,23 @@ jobs:
               const sellRatio = maxSellCount / totalTrades;
               const buyRatio = maxBuyCount / totalTrades;
 
-              // Dominant side:
-              // Red Sells at same price -> LONG (absorption of sellers)
-              // Green Buys at same price -> SHORT (absorption of buyers)
+              // Direction Selection:
+              // Standard Directional:
+              // RED (Sell) dominant -> SHORT
+              // GREEN (Buy) dominant -> LONG
+              // (Can be flipped using INVERT_SIDE env var)
               let side = "";
               let dominantPrice = 0;
               let bestRatio = 0;
               let color = "";
 
               if (sellRatio >= buyRatio) {
-                side = "long";
+                side = INVERT_SIDE ? "long" : "short";
                 dominantPrice = +maxSellPrice;
                 bestRatio = sellRatio;
                 color = "RED (Sell)";
               } else {
-                side = "short";
+                side = INVERT_SIDE ? "short" : "long";
                 dominantPrice = +maxBuyPrice;
                 bestRatio = buyRatio;
                 color = "GREEN (Buy)";
@@ -308,8 +312,7 @@ jobs:
               // Proximity relative to 75% target
               const proximityPct = (bestRatio / TARGET_ABSORPTION_RATIO) * 100;
 
-              // Pure Absorption Scoring:
-              // Proximity is 100% of the score. Range2h serves solely as a minor tiebreaker.
+              // Pure Absorption Scoring: Proximity drives 100% of rank
               const score = proximityPct + (range2h * 0.01);
 
               return {
@@ -341,7 +344,7 @@ jobs:
               return (now - last) >= COOLDOWN_MS;
             });
 
-            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible shared coins...`);
+            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible shared coins (Mapping: RED->${INVERT_SIDE ? 'LONG' : 'SHORT'}, GREEN->${INVERT_SIDE ? 'SHORT' : 'LONG'})...`);
 
             const scoredCoins = [];
             const BATCH_SIZE = 10;
@@ -358,10 +361,10 @@ jobs:
               await sleep(150);
             }
 
-            // Pure proximity sort (highest same-price trade concentration wins)
+            // Rank strictly by highest trade concentration
             scoredCoins.sort((a, b) => b.score - a.score);
 
-            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates (Ranked strictly by Absorption):`);
+            log(`🏆 Evaluated ${scoredCoins.length} shared symbols. Top candidates:`);
             scoredCoins.slice(0, 8).forEach((c, idx) => {
               log(`   ${idx + 1}. ${c.symbol} | ${c.side.toUpperCase()} | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
             });
@@ -390,7 +393,7 @@ jobs:
                 symbol: r.symbol.replace("USDT", ""),
                 symbol_full: r.symbol,
                 quote: "USDT",
-                side: r.side, // Long or Short strictly
+                side: r.side,
                 rank: i + 1,
                 entry_policy: "smart_swing_limit",
                 entry_type: "limit",
@@ -408,8 +411,8 @@ jobs:
                 p_win: +(r.ratio).toFixed(3),
                 p_lcb: +(r.ratio).toFixed(3),
                 p_raw: +(r.ratio).toFixed(3),
-                calib_key: `side:${r.side}|strategy:5m_absorption`,
-                regime: "absorption",
+                calib_key: `side:${r.side}|strategy:5m_directional`,
+                regime: "directional",
                 ttl_sec: 1800,
                 size_bps: 50,
                 confidence: confidence,
@@ -419,7 +422,7 @@ jobs:
                   { factor: "Shared_Binance_Bybit", value: "YES", contribution: 10 }
                 ],
                 reasons_text: [
-                  `5m Absorption: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} (Proximity: ${r.proximityPct.toFixed(1)}%, 2hRange: ${r.range2h.toFixed(2)}%)`
+                  `5m Directional: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} -> ${r.side.toUpperCase()} (Proximity: ${r.proximityPct.toFixed(1)}%)`
                 ]
               });
 
@@ -434,11 +437,12 @@ jobs:
               source: "external_pusher",
               meta: {
                 origin: "github_actions",
-                strategy: "binance-bybit-shared-5m-absorption",
+                strategy: "binance-bybit-shared-5m-directional",
                 exchange: "bybit_linear",
                 shared_with: "binance_futures",
                 min_2h_range_pct: MIN_2H_RANGE_PCT,
                 target_absorption_pct: TARGET_ABSORPTION_PCT,
+                inverted_direction: INVERT_SIDE,
                 ideas_count: ideas.length
               },
               top_n: ideas.length,
