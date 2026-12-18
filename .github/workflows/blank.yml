@@ -1,4 +1,4 @@
-name: Ideas Pusher (BYBIT 2H Range & 5M Absorption)
+name: Ideas Pusher (BYBIT 2H Range & 5M Absorption Proxy)
 on:
   repository_dispatch:
     types: [run_B]
@@ -20,9 +20,10 @@ jobs:
       GIST_ID: ${{ secrets.GIST_ID }}
       TOP_N: ${{ vars.TOP_N }}
       NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
+      BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
       MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
-      ABSORPTION_THRESHOLD_PCT: "75.0" # >= 75% same-price trades in last 5m
-      MIN_TRADES_5M: "20"
+      TARGET_ABSORPTION_PCT: "75.0" # 75% same-price benchmark
+      MIN_TRADES_5M: "15" # Minimum trades in 5 minutes
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -42,12 +43,13 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-absorption-pusher/2.0.0";
-          const BYBIT_BASES = [
+          const UA = "gh-actions-absorption-proxy/3.0.0";
+          const PROXY_BASE = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
+          const BYBIT_ENDPOINTS = [
+            PROXY_BASE,
             "https://api.bybit.com",
             "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/mainnet"
           ];
-          let ACTIVE_BYBIT_BASE = BYBIT_BASES[0];
 
           const PUSH_URL = process.env.WORKER_PUSH_URL || "";
           const PUSH_TOKEN = process.env.PUSH_TOKEN || "";
@@ -58,9 +60,10 @@ jobs:
           const TOP_N = Number(process.env.TOP_N || "3");
           const NOTIONAL = Number(process.env.NOTIONAL_USD || "300");
           const MIN_2H_RANGE_PCT = Number(process.env.MIN_2H_RANGE_PCT || "2.0");
-          const ABSORPTION_THRESHOLD = Number(process.env.ABSORPTION_THRESHOLD_PCT || "75.0") / 100.0;
-          const MIN_TRADES_5M = Number(process.env.MIN_TRADES_5M || "20");
-          const COOLDOWN_MS = 30 * 60 * 1000;
+          const TARGET_ABSORPTION_PCT = Number(process.env.TARGET_ABSORPTION_PCT || "75.0");
+          const TARGET_ABSORPTION_RATIO = TARGET_ABSORPTION_PCT / 100.0;
+          const MIN_TRADES_5M = Number(process.env.MIN_TRADES_5M || "15");
+          const COOLDOWN_MS = 25 * 60 * 1000;
 
           const log = (...a) => console.log("[gha]", ...a);
           const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -77,12 +80,11 @@ jobs:
           }
 
           async function getJSON(path) {
-            for (const base of BYBIT_BASES) {
+            for (const base of BYBIT_ENDPOINTS) {
               try {
                 const url = `${base}${path}`;
                 const r = await fetchWithTimeout(url, {}, 8000);
                 if (r?.ok) {
-                  ACTIVE_BYBIT_BASE = base;
                   return await r.json();
                 }
               } catch {}
@@ -122,10 +124,9 @@ jobs:
             } catch {}
           }
 
-          // ---------- Step 1: 2-Hour Range Filter (>= 2%) ----------
+          // ---------- Step 1: Universe & 2H Volatility Filter (>= 2%) ----------
           async function get2hRangePct(symbol) {
             try {
-              // Fetch last 2 one-hour candles
               const res = await getJSON(`/v5/market/kline?category=linear&symbol=${symbol}&interval=60&limit=2`);
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list) || res.result.list.length < 2) return 0;
               const candles = res.result.list;
@@ -140,22 +141,26 @@ jobs:
             }
           }
 
-          async function fetchHigh2hVolatilityCoins() {
-            log(`📡 Scanning Bybit tickers for high activity (preparing 2h range filter >= ${MIN_2H_RANGE_PCT}%)...`);
+          async function fetchUniverseWith2hVolatility() {
+            log(`📡 Fetching entire universe via proxy (${PROXY_BASE})...`);
             const data = await getJSON("/v5/market/tickers?category=linear");
             if (data?.retCode !== 0 || !Array.isArray(data?.result?.list)) {
-              log("❌ Failed to fetch tickers from Bybit");
+              log("❌ Failed to fetch tickers from Bybit via proxy");
               return [];
             }
 
-            const activeCandidates = [];
+            const candidates = [];
             for (const t of data.result.list) {
               if (!t.symbol.endsWith("USDT")) continue;
               const last = +t.lastPrice || 0;
               const turnover24h = +t.turnover24h || 0;
-              if (last <= 0 || turnover24h < 500000) continue;
+              const high24h = +t.highPrice24h || 0;
+              const low24h = +t.lowPrice24h || 0;
 
-              activeCandidates.push({
+              if (last <= 0 || turnover24h < 200000) continue;
+              if (low24h > 0 && ((high24h - low24h) / low24h) * 100 < MIN_2H_RANGE_PCT) continue;
+
+              candidates.push({
                 symbol: t.symbol,
                 base: t.symbol.replace("USDT", ""),
                 quote: "USDT",
@@ -164,13 +169,12 @@ jobs:
               });
             }
 
-            // Prioritize most liquid/active coins for 2h check
-            activeCandidates.sort((a, b) => b.turnover24h - a.turnover24h);
-            const toScan = activeCandidates.slice(0, 60);
+            candidates.sort((a, b) => b.turnover24h - a.turnover24h);
+            const toScan = candidates.slice(0, 80);
 
-            log(`🔍 Checking exact 2-hour range on top ${toScan.length} active symbols...`);
+            log(`🔍 Evaluating 2h high/low range on top ${toScan.length} liquid symbols...`);
             const qualified = [];
-            const BATCH = 10;
+            const BATCH = 12;
 
             for (let i = 0; i < toScan.length; i += BATCH) {
               const slice = toScan.slice(i, i + BATCH);
@@ -184,25 +188,23 @@ jobs:
                   qualified.push(r);
                 }
               }
-              await sleep(150);
+              await sleep(120);
             }
 
-            qualified.sort((a, b) => b.range2h - a.range2h);
-            log(`✅ Qualified ${qualified.length} symbols with 2h range >= ${MIN_2H_RANGE_PCT}%.`);
+            log(`✅ ${qualified.length} symbols passed 2-hour range filter (>= ${MIN_2H_RANGE_PCT}%).`);
             return qualified;
           }
 
-          // ---------- Step 2: 5-Minute Trade Absorption Check ----------
-          async function check5mTradesAbsorption(symbol) {
+          // ---------- Step 2: 5M Trade Concentration & Proximity Scoring ----------
+          async function score5mAbsorption(symbol, range2h) {
             try {
               const res = await getJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list)) return null;
 
               const trades = res.result.list;
               const fiveMinAgo = Date.now() - (5 * 60 * 1000);
-
-              // Filter trades inside last 5 minutes
               const trades5m = trades.filter(t => (+t.time >= fiveMinAgo));
+
               if (trades5m.length < MIN_TRADES_5M) return null;
 
               const totalTrades = trades5m.length;
@@ -211,7 +213,7 @@ jobs:
 
               for (const t of trades5m) {
                 const px = String(t.price);
-                const side = String(t.side).toLowerCase(); // "buy" or "sell"
+                const side = String(t.side).toLowerCase();
 
                 if (side === "sell") {
                   sellPriceMap.set(px, (sellPriceMap.get(px) || 0) + 1);
@@ -220,7 +222,6 @@ jobs:
                 }
               }
 
-              // Most concentrated Red (Sell) price
               let maxSellPrice = null;
               let maxSellCount = 0;
               for (const [px, count] of sellPriceMap.entries()) {
@@ -230,7 +231,6 @@ jobs:
                 }
               }
 
-              // Most concentrated Green (Buy) price
               let maxBuyPrice = null;
               let maxBuyCount = 0;
               for (const [px, count] of buyPriceMap.entries()) {
@@ -243,35 +243,40 @@ jobs:
               const sellRatio = maxSellCount / totalTrades;
               const buyRatio = maxBuyCount / totalTrades;
 
-              // Condition 1: >= 75% all RED (Sell) at exact same price -> LONG
-              if (sellRatio >= ABSORPTION_THRESHOLD) {
-                return {
-                  symbol,
-                  side: "long",
-                  dominantPrice: +maxSellPrice,
-                  samePriceCount: maxSellCount,
-                  totalTrades5m: totalTrades,
-                  ratio: sellRatio,
-                  color: "RED (Sell)",
-                  reason: `5m Absorption: ${(sellRatio * 100).toFixed(1)}% of all trades in last 5m were RED at exact price ${maxSellPrice}`
-                };
+              // Dominant side: Sells (Red) -> LONG | Buys (Green) -> SHORT
+              let side = "";
+              let dominantPrice = 0;
+              let bestRatio = 0;
+              let color = "";
+
+              if (sellRatio >= buyRatio) {
+                side = "long";
+                dominantPrice = +maxSellPrice;
+                bestRatio = sellRatio;
+                color = "RED (Sell)";
+              } else {
+                side = "short";
+                dominantPrice = +maxBuyPrice;
+                bestRatio = buyRatio;
+                color = "GREEN (Buy)";
               }
 
-              // Condition 2: >= 75% all GREEN (Buy) at exact same price -> SHORT
-              if (buyRatio >= ABSORPTION_THRESHOLD) {
-                return {
-                  symbol,
-                  side: "short",
-                  dominantPrice: +maxBuyPrice,
-                  samePriceCount: maxBuyCount,
-                  totalTrades5m: totalTrades,
-                  ratio: buyRatio,
-                  color: "GREEN (Buy)",
-                  reason: `5m Absorption: ${(buyRatio * 100).toFixed(1)}% of all trades in last 5m were GREEN at exact price ${maxBuyPrice}`
-                };
-              }
+              // Proximity calculation relative to 75%
+              const proximityPct = (bestRatio / TARGET_ABSORPTION_RATIO) * 100;
+              // Total score combines proximity percentage and 2h volatility
+              const score = proximityPct + (range2h * 3);
 
-              return null;
+              return {
+                symbol,
+                side,
+                dominantPrice,
+                ratio: bestRatio,
+                color,
+                totalTrades5m: totalTrades,
+                range2h,
+                proximityPct,
+                score
+              };
             } catch {
               return null;
             }
@@ -282,80 +287,96 @@ jobs:
             const cooldowns = await loadGistCooldowns();
             const now = Date.now();
 
-            const candidates = await fetchHigh2hVolatilityCoins();
-            const eligible = candidates.filter(c => {
+            const universe = await fetchUniverseWith2hVolatility();
+            const eligible = universe.filter(c => {
               const last = cooldowns[c.symbol] || 0;
               return (now - last) >= COOLDOWN_MS;
             });
 
-            log(`🔎 Scanning 5-minute trade stream on ${eligible.length} eligible coins...`);
+            log(`🔍 Scoring absorption proximity on ${eligible.length} eligible coins...`);
 
-            const ideas = [];
+            const scoredCoins = [];
             const BATCH_SIZE = 10;
 
             for (let i = 0; i < eligible.length; i += BATCH_SIZE) {
               const batch = eligible.slice(i, i + BATCH_SIZE);
-              const results = await Promise.all(batch.map(c => check5mTradesAbsorption(c.symbol)));
+              const batchResults = await Promise.all(batch.map(c => score5mAbsorption(c.symbol, c.range2h)));
 
-              for (const r of results) {
-                if (r) {
-                  log(`🎯 [SIGNAL TRIGGERED] ${r.symbol} -> ${r.side.toUpperCase()} | ${r.color} @ ${r.dominantPrice} (${(r.ratio * 100).toFixed(1)}% in 5m)`);
-
-                  const entryMid = r.dominantPrice;
-                  const tpBps = 150;
-                  const slBps = 100;
-                  const tpF = tpBps / 10000;
-                  const slF = slBps / 10000;
-
-                  const isLong = r.side === "long";
-                  const tpAbs = isLong ? entryMid * (1 + tpF) : entryMid * (1 - tpF);
-                  const slAbs = isLong ? entryMid * (1 - slF) : entryMid * (1 + slF);
-
-                  const confidence = Math.round(r.ratio * 100);
-
-                  ideas.push({
-                    idea_id: uuidv4(),
-                    client_order_id: `abs_${r.symbol.toLowerCase()}_${Date.now().toString().slice(-6)}`,
-                    symbol: r.symbol.replace("USDT", ""),
-                    symbol_full: r.symbol,
-                    quote: "USDT",
-                    side: r.side,
-                    rank: ideas.length + 1,
-                    entry_policy: "smart_swing_limit",
-                    entry_type: "limit",
-                    activation: "on_fill",
-                    entry_mid: entryMid,
-                    entry_limit: entryMid,
-                    tp_abs: tpAbs,
-                    sl_abs: slAbs,
-                    tp_bps: tpBps,
-                    sl_bps: slBps,
-                    rrr: +(tpBps / slBps).toFixed(2),
-                    exp_lcb_bps: 45,
-                    ev_bps: 50,
-                    cost_bps: 10,
-                    p_win: +(r.ratio).toFixed(3),
-                    p_lcb: +(r.ratio).toFixed(3),
-                    p_raw: +(r.ratio).toFixed(3),
-                    calib_key: `side:${r.side}|strategy:5m_absorption`,
-                    regime: "absorption",
-                    ttl_sec: 1800,
-                    size_bps: 50,
-                    confidence: confidence,
-                    reasons: [
-                      { factor: "Absorption_5m", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 80 },
-                      { factor: "Trades_Count", value: String(r.totalTrades5m), contribution: 20 }
-                    ],
-                    reasons_text: [r.reason]
-                  });
-
-                  cooldowns[r.symbol] = now;
-                  if (ideas.length >= TOP_N) break;
+              for (const r of batchResults) {
+                if (r && r.dominantPrice > 0) {
+                  scoredCoins.push(r);
                 }
               }
+              await sleep(150);
+            }
 
-              if (ideas.length >= TOP_N) break;
-              await sleep(200);
+            // Rank all candidates by proximity score (highest first)
+            scoredCoins.sort((a, b) => b.score - a.score);
+
+            log(`🏆 Evaluated ${scoredCoins.length} symbols. Top candidates:`);
+            scoredCoins.slice(0, 8).forEach((c, idx) => {
+              log(`   ${idx + 1}. ${c.symbol} | ${c.side.toUpperCase()} | Ratio: ${(c.ratio * 100).toFixed(1)}% (${c.color}) | Proximity: ${c.proximityPct.toFixed(1)}% | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(1)}`);
+            });
+
+            // Select TOP_N ideas
+            const selected = scoredCoins.slice(0, TOP_N);
+            const ideas = [];
+
+            for (let i = 0; i < selected.length; i++) {
+              const r = selected[i];
+              const entryMid = r.dominantPrice;
+
+              const tpBps = Math.max(120, Math.round(r.range2h * 40));
+              const slBps = Math.max(80, Math.round(r.range2h * 25));
+              const tpF = tpBps / 10000;
+              const slF = slBps / 10000;
+
+              const isLong = r.side === "long";
+              const tpAbs = isLong ? entryMid * (1 + tpF) : entryMid * (1 - tpF);
+              const slAbs = isLong ? entryMid * (1 - slF) : entryMid * (1 + slF);
+
+              const confidence = Math.min(100, Math.round(r.proximityPct));
+
+              ideas.push({
+                idea_id: uuidv4(),
+                client_order_id: `abs_${r.symbol.toLowerCase()}_${Date.now().toString().slice(-6)}`,
+                symbol: r.symbol.replace("USDT", ""),
+                symbol_full: r.symbol,
+                quote: "USDT",
+                side: r.side,
+                rank: i + 1,
+                entry_policy: "smart_swing_limit",
+                entry_type: "limit",
+                activation: "on_fill",
+                entry_mid: entryMid,
+                entry_limit: entryMid,
+                tp_abs: tpAbs,
+                sl_abs: slAbs,
+                tp_bps: tpBps,
+                sl_bps: slBps,
+                rrr: +(tpBps / slBps).toFixed(2),
+                exp_lcb_bps: 40,
+                ev_bps: 45,
+                cost_bps: 10,
+                p_win: +(r.ratio).toFixed(3),
+                p_lcb: +(r.ratio).toFixed(3),
+                p_raw: +(r.ratio).toFixed(3),
+                calib_key: `side:${r.side}|strategy:5m_absorption`,
+                regime: "absorption",
+                ttl_sec: 1800,
+                size_bps: 50,
+                confidence: confidence,
+                reasons: [
+                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 60 },
+                  { factor: "Same_Price_Ratio", value: `${(r.ratio * 100).toFixed(1)}%`, contribution: 25 },
+                  { factor: "Range_2h", value: `${r.range2h.toFixed(2)}%`, contribution: 15 }
+                ],
+                reasons_text: [
+                  `5m Absorption: ${(r.ratio * 100).toFixed(1)}% trades were ${r.color} at ${r.dominantPrice} (Proximity: ${r.proximityPct.toFixed(1)}%, 2hRange: ${r.range2h.toFixed(2)}%)`
+                ]
+              });
+
+              cooldowns[r.symbol] = now;
             }
 
             await saveGistCooldowns(cooldowns);
@@ -366,10 +387,11 @@ jobs:
               source: "external_pusher",
               meta: {
                 origin: "github_actions",
-                strategy: "bybit-2h-range-5m-absorption",
+                strategy: "bybit-2h-range-5m-absorption-proxy",
                 exchange: "bybit_linear",
+                proxy_used: PROXY_BASE,
                 min_2h_range_pct: MIN_2H_RANGE_PCT,
-                absorption_threshold_pct: ABSORPTION_THRESHOLD * 100,
+                target_absorption_pct: TARGET_ABSORPTION_PCT,
                 ideas_count: ideas.length
               },
               top_n: ideas.length,
