@@ -1,14 +1,15 @@
-name: Ideas Pusher v2 (Auto Long/Short · Reversal Tilt · RR 3:1)
+name: Ideas Pusher v3 (Auto Long/Short · Scored Reversal Tilt · RR 3:1)
 on:
-
+  schedule:
+    - cron: "*/10 * * * *"
   repository_dispatch:
     types: [run_X]
   workflow_dispatch: {}
 permissions:
   contents: write
 concurrency:
-  group: ideas-reversal-tilt-v2
-  cancel-in-progress: true
+  group: ideas-reversal-tilt-v3
+  cancel-in-progress: false
 jobs:
   push:
     runs-on: ubuntu-latest
@@ -54,7 +55,7 @@ jobs:
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
 
-          const UA            = 'gh-actions-sniper/2.1.0';
+          const UA            = 'gh-actions-sniper/3.0.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
           const PUSH_URL      = env('WORKER_PUSH_URL', '');
@@ -68,50 +69,51 @@ jobs:
           const NOTIONAL      = num('NOTIONAL_USD', 300);
 
           const C = {
-            universeSize:    num('UNIVERSE_SIZE', 60),
-            minTurnover:     num('MIN_TURNOVER_24H', 2000000),
-            binanceCheck:    flag('BINANCE_CROSSCHECK', true),
-            // Phase 1: impulse → hold → location (1-min candles)
-            preBars:         num('PRE_BARS', 45),
-            stabBars:        num('STAB_BARS', 5),
-            minImpulsePct:   num('MIN_IMPULSE_PCT', 0.8),
-            maxImpulsePct:   num('MAX_IMPULSE_PCT', 8.0),
-            minImpulseAtr:   num('MIN_IMPULSE_ATR', 4),
-            maxStabRangePct: num('MAX_STAB_RANGE_PCT', 0.35),
-            maxCompression:  num('MAX_COMPRESSION', 0.7),
-            maxRetrace:      num('MAX_RETRACE', 0.382),
-            // Phase 2: trade tape (buy/sell incline)
-            tiltWindowSec:   num('TILT_WINDOW_SEC', 180),
-            accelWindowSec:  num('ACCEL_WINDOW_SEC', 60),
-            minTrades3m:     num('MIN_TRADES_3M', 25),
-            tiltCenter:      num('TILT_CENTER', 54),
-            tiltWidth:       num('TILT_WIDTH', 3),
-            tiltMin:         num('TILT_MIN', 50.5),
-            tiltMax:         num('TILT_MAX', 58),
-            maxTapeAgeSec:   num('MAX_TAPE_AGE_SEC', 30),
-            minTapeSpanSec:  num('MIN_TAPE_SPAN_SEC', 45),
-            // Phase 3: risk / reward
-            rrTarget:        num('RR_TARGET', 3),
-            minRiskPct:      num('MIN_RISK_PCT', 0.30),
-            maxRiskPct:      num('MAX_RISK_PCT', 2.0),
-            costPct:         num('COST_PCT', 0.12),
-            stopAtrBuffer:   num('STOP_ATR_BUFFER', 0.3),
-            ttlMin:          num('SIGNAL_TTL_MIN', 30),
-            // Gate & housekeeping
-            minScore:        num('MIN_SCORE_THRESHOLD', 65),
-            cooldownMin:     num('COOLDOWN_MIN', 25),
-            maxOpen:         num('MAX_OPEN_SIGNALS', 3),
-            killEnabled:     flag('KILL_SWITCH_ENABLED', true),
-            killMinSample:   num('KILL_MIN_SAMPLE', 30),
-            noSignalDelayMs: num('NO_SIGNAL_DELAY_MS', 300000),
+            universeSize:       num('UNIVERSE_SIZE', 60),
+            minTurnover:        num('MIN_TURNOVER_24H', 2000000),
+            binanceCheck:       flag('BINANCE_CROSSCHECK', true),
+            // Structure (1-min bars). Only definitional checks are hard.
+            preBars:            num('PRE_BARS', 45),
+            stabBars:           num('STAB_BARS', 5),
+            minImpulseFloorPct: num('MIN_IMPULSE_FLOOR_PCT', 0.3),
+            // Tape data quality (no data = no opinion)
+            minTrades3m:        num('MIN_TRADES_3M', 25),
+            maxTapeAgeSec:      num('MAX_TAPE_AGE_SEC', 30),
+            minTapeSpanSec:     num('MIN_TAPE_SPAN_SEC', 45),
+            tiltWindowSec:      num('TILT_WINDOW_SEC', 180),
+            accelWindowSec:     num('ACCEL_WINDOW_SEC', 60),
+            // Risk feasibility (sizing and costs)
+            rrTarget:           num('RR_TARGET', 3),
+            minRiskPct:         num('MIN_RISK_PCT', 0.30),
+            maxRiskPct:         num('MAX_RISK_PCT', 2.0),
+            costPct:            num('COST_PCT', 0.12),
+            stopAtrBuffer:      num('STOP_ATR_BUFFER', 0.3),
+            ttlMin:             num('SIGNAL_TTL_MIN', 30),
+            // Score
+            minScore:           num('MIN_SCORE_THRESHOLD', 65),
+            tiltRampLo:         num('TILT_RAMP_LO', 48),
+            tiltFullLo:         num('TILT_FULL_LO', 53),
+            tiltFullHi:         num('TILT_FULL_HI', 57),
+            tiltZeroHi:         num('TILT_ZERO_HI', 65),
+            cooldownMin:        num('COOLDOWN_MIN', 25),
+            maxOpen:            num('MAX_OPEN_SIGNALS', 3),
+            killEnabled:        flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:      num('KILL_MIN_SAMPLE', 30),
+            noSignalDelayMs:    num('NO_SIGNAL_DELAY_MS', 300000),
           };
+
+          // Score weights (sum = 100). Tune these, not gates.
+          const W = { impulse: 10, hold: 10, tight: 10, compression: 8, location: 10, proximity: 10,
+                      tilt: 18, accel: 12, absorption: 5, room: 4, tape: 3 };
 
           /* ───────────────────────── HELPERS ───────────────────────── */
           const log   = (...a) => console.log('[gha]', ...a);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
           const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-          const bell  = (x, c, w) => Math.exp(-((x - c) ** 2) / (2 * w * w));
+          // 0 at a, 1 at b. Works for descending ranges too (ramp(x, 4, 1.5) falls from 4 to 1.5).
+          const ramp  = (x, a, b) => clamp((x - a) / (b - a), 0, 1);
           const avg   = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+          const bucketLabel = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
 
           async function fetchT(url, opts = {}, ms = 9000) {
             const ac = new AbortController();
@@ -172,24 +174,23 @@ jobs:
             return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
           });
 
-          /* ───────── PHASE 1: prior impulse → stabilisation → location ───────── */
+          /* ───────── PHASE 1: structure (raw metrics only, no scoring here) ───────── */
           function detectSetup(bars, side) {
-            const S = C.stabBars, P = C.preBars;
-            const N = bars.length;
+            const S = C.stabBars, P = C.preBars, N = bars.length;
             if (N < P + S + 5) return null;
 
-            const pre  = bars.slice(N - S - P, N - S); // impulse region
-            const stab = bars.slice(N - S);            // most recent quiet bars
+            const pre  = bars.slice(N - S - P, N - S);  // impulse region
+            const stab = bars.slice(N - S);             // recent hold region
             const last = bars[N - 1];
 
             let hi, lo, hiI, loI;
-            if (side === 'long') {                     // impulse DOWN: swing high → lower low
+            if (side === 'long') {                      // impulse DOWN: swing high, then lower low
               hi = -Infinity; hiI = -1;
               pre.forEach((b, i) => { if (b.h > hi) { hi = b.h; hiI = i; } });
               lo = Infinity; loI = -1;
               for (let i = hiI; i < pre.length; i++) if (pre[i].l < lo) { lo = pre[i].l; loI = i; }
               if (loI <= hiI) return null;
-            } else {                                   // impulse UP: swing low → higher high
+            } else {                                    // impulse UP: swing low, then higher high
               lo = Infinity; loI = -1;
               pre.forEach((b, i) => { if (b.l < lo) { lo = b.l; loI = i; } });
               hi = -Infinity; hiI = -1;
@@ -198,36 +199,31 @@ jobs:
             }
 
             const impulsePct = side === 'long' ? ((hi - lo) / hi) * 100 : ((hi - lo) / lo) * 100;
-            if (impulsePct < C.minImpulsePct || impulsePct > C.maxImpulsePct) return null;
+            if (!(impulsePct >= C.minImpulseFloorPct)) return null;
 
             const atrPct = (avg(trueRanges(bars.slice(-30))) / last.c) * 100;
             if (!(atrPct > 0)) return null;
-            const impulseAtr = impulsePct / atrPct;
-            if (impulseAtr < C.minImpulseAtr) return null;
 
             const stabHi = Math.max(...stab.map(b => b.h));
             const stabLo = Math.min(...stab.map(b => b.l));
-            const stabRangePct = ((stabHi - stabLo) / stabLo) * 100;
-            if (stabRangePct > C.maxStabRangePct) return null;
-
-            // Structure must HOLD: higher low (long) / lower high (short)
+            // Definitional: a long needs a higher low than the impulse low; a short needs a lower high
             if (side === 'long'  && stabLo <= lo) return null;
             if (side === 'short' && stabHi >= hi) return null;
 
-            // Compression: recent bars quieter than the surrounding context
-            const compression = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
-            if (compression > C.maxCompression) return null;
+            const impulseAtr   = impulsePct / atrPct;
+            const stabRangePct = ((stabHi - stabLo) / stabLo) * 100;
+            const stabRangeAtr = stabRangePct / atrPct;
+            const holdPct      = side === 'long' ? ((stabLo - lo) / lo) * 100 : ((hi - stabHi) / hi) * 100;
+            const holdAtr      = holdPct / atrPct;
+            const compression  = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
+            const span         = hi - lo;
+            const retrace      = side === 'long' ? (last.c - lo) / span : (hi - last.c) / span;
 
-            // Location: fraction of the impulse already reversed (late guard)
-            const span = hi - lo;
-            const retrace = side === 'long' ? (last.c - lo) / span : (hi - last.c) / span;
-            if (retrace < 0 || retrace > C.maxRetrace) return null;
-
-            return { side, hi, lo, stabHi, stabLo, impulsePct, impulseAtr, atrPct,
-                     stabRangePct, compression, retrace };
+            return { side, hi, lo, stabHi, stabLo, impulsePct, atrPct,
+                     impulseAtr, stabRangeAtr, holdAtr, compression, retrace };
           }
 
-          /* ───────── PHASE 2: trade tape (buy/sell incline + acceleration) ───────── */
+          /* ───────── PHASE 2: trade tape ───────── */
           function inclineOf(trades) {
             let bv = 0, sv = 0, bc = 0, sc = 0;
             for (const t of trades) {
@@ -239,7 +235,7 @@ jobs:
             return { incl: (vr * 0.6 + cr * 0.4) * 100, n: trades.length };
           }
 
-          // Returns { reject } on failure, or tape metrics on success
+          // Returns { reject } for data problems only, otherwise tape metrics
           async function tapeFlow(symbol, now) {
             const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
             if (!Array.isArray(r?.list) || r.list.length === 0) return { reject: 'no_tape' };
@@ -256,10 +252,9 @@ jobs:
             const spanSec = (now - oldestT) / 1000;
             if (spanSec < C.minTapeSpanSec) return { reject: 'short_tape' };
 
-            // Use the tape that exists: up to tiltWindowSec, never more than the span we have
-            const windowSec = Math.min(C.tiltWindowSec, spanSec);
-            const accelSec  = Math.min(C.accelWindowSec, windowSec / 3);
-            const win       = trades.filter(t => t.t >= now - windowSec * 1000);
+            const windowSec  = Math.min(C.tiltWindowSec, spanSec);
+            const accelSec   = Math.min(C.accelWindowSec, windowSec / 3);
+            const win        = trades.filter(t => t.t >= now - windowSec * 1000);
             if (win.length < 10) return { reject: 'few_window_trades' };
 
             const accelStart = now - accelSec * 1000;
@@ -267,7 +262,6 @@ jobs:
             const accel = inclineOf(win.filter(t => t.t >= accelStart));
             const prior = inclineOf(win.filter(t => t.t < accelStart));
 
-            // Same-price cluster (absorption proxy)
             const cl = new Map();
             for (const t of win) cl.set(t.p, (cl.get(t.p) || 0) + 1);
             let domCount = 0;
@@ -283,41 +277,53 @@ jobs:
             };
           }
 
-          /* ───────── PHASE 3: gates, risk plan, score ───────── */
-          // Returns { reject } on failure, or a scored candidate on success
+          /* ───────── PHASE 3: score (features 0..1, weighted to 100) ───────── */
           function evaluate(setup, tape) {
-            const L = setup.side === 'long';
-            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;
+            const L         = setup.side === 'long';
+            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;   // trade-side incline
             const accelSide = L ? tape.accelDelta : -tape.accelDelta;
+            const entry     = tape.lastPrice;
 
-            if (sideIncl < C.tiltMin || sideIncl > C.tiltMax) return { reject: 'tilt_band' };
-            if (accelSide < 0) return { reject: 'accel_negative' };
-            if (L  && tape.lastPrice < setup.stabLo) return { reject: 'hold_broken' };
-            if (!L && tape.lastPrice > setup.stabHi) return { reject: 'hold_broken' };
+            // Hard: setup is invalidated
+            if (L ? entry < setup.stabLo : entry > setup.stabHi) return { reject: 'hold_broken' };
 
-            const entry  = tape.lastPrice;
-            const buffer = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
-            const stop   = L ? setup.stabLo * (1 - buffer) : setup.stabHi * (1 + buffer);
-            const riskPct = (Math.abs(entry - stop) / entry) * 100;
+            // Hard: risk must be placeable and worth the costs
+            const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
+            const stop    = L ? setup.stabLo * (1 - buffer) : setup.stabHi * (1 + buffer);
+            if (!(L ? entry > stop : entry < stop)) return { reject: 'invalid_stop' };
+            const riskAbs = Math.abs(entry - stop);
+            const riskPct = (riskAbs / entry) * 100;
             const minRisk = Math.max(C.minRiskPct, C.costPct * 2.5);
             if (riskPct < minRisk || riskPct > C.maxRiskPct) return { reject: 'risk_range' };
 
             const rewardPct = riskPct * C.rrTarget;
-            const tp = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
-            if (L ? tp > setup.hi : tp < setup.lo) return { reject: 'target_beyond_structure' };
+            const tp        = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
+            const roomR     = L ? (setup.hi - entry) / riskAbs : (entry - setup.lo) / riskAbs;
+            const offAtr    = ((L ? entry - setup.stabLo : setup.stabHi - entry) / entry) * 100 / setup.atrPct;
 
-            const parts = {
-              impulse:     clamp((setup.impulseAtr - C.minImpulseAtr) / (C.minImpulseAtr * 2), 0, 1) * 20,
-              compression: clamp(1 - setup.compression / C.maxCompression, 0, 1) * 15,
-              tilt:        bell(sideIncl, C.tiltCenter, C.tiltWidth) * 25,
-              accel:       clamp(accelSide / 3, 0, 1) * 15,
-              location:    clamp(1 - setup.retrace / C.maxRetrace, 0, 1) * 15,
-              absorption:  clamp(tape.clusterRatio / 0.10, 0, 1) * 10,
+            // Soft features, each 0..1
+            const f = {
+              impulse:     ramp(setup.impulseAtr, 2, 6) * ramp(setup.impulseAtr, 20, 12), // over-extension fades
+              hold:        ramp(setup.holdAtr, 0, 1.5),
+              tight:       ramp(setup.stabRangeAtr, 4, 1.5),
+              compression: ramp(setup.compression, 1.0, 0.5),
+              location:    setup.retrace < 0 ? 0 : ramp(setup.retrace, 0.618, 0),  // earlier = better
+              proximity:   ramp(offAtr, 2.5, 0.5),                                 // near the hold = better
+              tilt:        Math.min(ramp(sideIncl, C.tiltRampLo, C.tiltFullLo),    // trapezoid
+                                    ramp(sideIncl, C.tiltZeroHi, C.tiltFullHi)),
+              accel:       ramp(accelSide, -1, 3),
+              absorption:  ramp(tape.clusterRatio, 0, 0.10),
+              room:        ramp(roomR, 1, 4),
+              tape:        0.5 * ramp(tape.spanSec, C.minTapeSpanSec, 180) +
+                           0.5 * ramp(tape.tradesWin, C.minTrades3m, 150),
             };
-            const score = Object.values(parts).reduce((a, b) => a + b, 0);
+
+            const parts = {};
+            let score = 0;
+            for (const k of Object.keys(W)) { parts[k] = f[k] * W[k]; score += parts[k]; }
 
             return { symbol: setup.symbol, side: setup.side, setup, tape,
-                     entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, score, parts };
+                     entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score };
           }
 
           /* ───────── STATE (Gist) ───────── */
@@ -361,7 +367,20 @@ jobs:
                      wr: n ? (wins / n) * 100 : 0, avgR };
           }
 
-          /* ───────── RESOLVE OPEN SIGNALS (measures the real win rate) ───────── */
+          // Does a higher score actually win more? This is the calibration check.
+          function bucketStats(closed) {
+            const m = {};
+            for (const c of closed) {
+              if (c.score == null) continue;
+              const k = bucketLabel(c.score);
+              m[k] = m[k] || { n: 0, w: 0, r: 0 };
+              m[k].n++; if (c.result === 'win') m[k].w++; m[k].r += c.r;
+            }
+            return Object.entries(m).map(([k, v]) =>
+              `${k}: n${v.n} WR ${(v.w / v.n * 100).toFixed(0)}% avgR ${(v.r / v.n).toFixed(2)}`);
+          }
+
+          /* ───────── RESOLVE OPEN SIGNALS ───────── */
           async function resolveOpen(st, now) {
             const stillOpen = [];
             for (const sig of st.open) {
@@ -388,7 +407,8 @@ jobs:
               }
 
               if (out) st.closed.push({ id: sig.id, symbol: sig.symbol_full, side: sig.side,
-                                        opened_at: sig.opened_at, closed_at: out.at, ...out });
+                                        score: sig.score ?? null, opened_at: sig.opened_at,
+                                        closed_at: out.at, ...out });
               else stillOpen.push(sig);
             }
             st.open = stillOpen;
@@ -430,6 +450,7 @@ jobs:
             const live = stats(st.closed);
             log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% (target 60%) | ` +
                 `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
+            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
 
             if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
               log(`🧯 KILL SWITCH: ${live.n} resolved, negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
@@ -443,7 +464,7 @@ jobs:
             const cands = universe.filter(c => !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
             log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
 
-            // Pass 1 — 1-min structure, both directions
+            // Pass 1: structure, both directions
             const setups = [];
             for (let i = 0; i < cands.length; i += 10) {
               const nowMs = Date.now();
@@ -455,15 +476,22 @@ jobs:
               for (const r of res) setups.push(...r);
               await sleep(150);
             }
-            log(`📐 Pass 1: ${setups.length} structural setups (impulse → hold → location)`);
+            log(`📐 Pass 1: ${setups.length} structures (impulse → hold → compression)`);
 
-            // Pass 2 — tape confirmation, score, best side per symbol; count every rejection
+            // Pass 2: tape + score. One tape fetch per symbol, shared by both sides.
+            const tapeCache = new Map();
+            const getTape = sym => {
+              if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
+              return tapeCache.get(sym);
+            };
             const best = new Map();
+            const scoredAll = [];
             const rejects = {};
             const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
+
             for (let i = 0; i < setups.length; i += 8) {
               const res = await Promise.all(setups.slice(i, i + 8).map(async s => {
-                const tape = await tapeFlow(s.symbol, Date.now());
+                const tape = await getTape(s.symbol);
                 if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
                 const ev = evaluate(s, tape);
                 if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
@@ -471,27 +499,38 @@ jobs:
               }));
               for (const r of res) {
                 if (!r) continue;
+                scoredAll.push(r);
                 const cur = best.get(r.symbol);
                 if (!cur || r.score > cur.score) best.set(r.symbol, r);
               }
               await sleep(150);
             }
-            log(`🔎 Pass 2 rejects: ${JSON.stringify(rejects)}`);
-            const ranked = [...best.values()].sort((a, b) => b.score - a.score);
 
-            log('🏆 Ranked candidates:');
+            const hist = {};
+            for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
+            log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
+            log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
+
+            const ranked = [...best.values()].sort((a, b) => b.score - a.score);
+            log(`🏆 Top candidates (threshold ${C.minScore}):`);
             ranked.slice(0, 10).forEach((r, i) => log(
               `  ${i + 1}. ${r.symbol} ${r.side.toUpperCase()} | score ${r.score.toFixed(1)} | ` +
               `tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
-              `impulse ${r.setup.impulsePct.toFixed(2)}% (${r.setup.impulseAtr.toFixed(1)} ATR) | ` +
-              `retrace ${(r.setup.retrace * 100).toFixed(0)}% | risk ${r.riskPct.toFixed(2)}% | RR ${C.rrTarget}:1`));
+              `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
+              `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
+            ranked.slice(0, 5).forEach(r => log(
+              `   ↳ ${r.symbol} ${Object.entries(r.f).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · ')}`));
 
             const qualified = ranked.filter(r => r.score >= C.minScore);
             const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
-            if (qualified.length === 0 || slots === 0) {
-              log(qualified.length === 0
-                ? `🛑 No setup ≥ ${C.minScore}. Best: ${ranked[0]?.score.toFixed(1) ?? 'n/a'}`
-                : `⏸ Max open signals reached (${st.open.length}).`);
+
+            if (slots === 0) {
+              log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
+              await saveState(st);
+              return 'busy';
+            }
+            if (qualified.length === 0) {
+              log(`🛑 No setup ≥ ${C.minScore}. Best: ${ranked[0] ? ranked[0].score.toFixed(1) : 'n/a'}`);
               await saveState(st);
               return 'none';
             }
@@ -509,7 +548,7 @@ jobs:
                 quote:           'USDT',
                 side:            r.side,                       // decided by the data
                 rank:            i + 1,
-                entry_policy:    'reversal_tilt_v2',
+                entry_policy:    'reversal_tilt_scored',
                 entry_type:      'limit',
                 activation:      'on_fill',
                 entry_mid:       r.entry,
@@ -525,25 +564,28 @@ jobs:
                 confidence:      Math.round(r.score),
                 p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null, // measured, not assumed
                 regime:          'reversal_accumulation',
-                calib_key:       `side:${r.side}|strategy:reversal_tilt_v2`,
+                calib_key:       `side:${r.side}|strategy:reversal_tilt_scored`,
                 score_breakdown: Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)])),
+                features:        Object.fromEntries(Object.entries(r.f).map(([k, v]) => [k, +v.toFixed(2)])),
                 pattern: {
                   impulse_pct:      +r.setup.impulsePct.toFixed(3),
                   impulse_atr:      +r.setup.impulseAtr.toFixed(2),
-                  stab_range_pct:   +r.setup.stabRangePct.toFixed(3),
+                  hold_atr:         +r.setup.holdAtr.toFixed(2),
+                  stab_range_atr:   +r.setup.stabRangeAtr.toFixed(2),
                   compression:      +r.setup.compression.toFixed(3),
                   retrace:          +r.setup.retrace.toFixed(3),
                   side_incline_pct: +r.sideIncl.toFixed(2),
                   accel_delta:      +r.accelSide.toFixed(2),
+                  room_r:           +r.roomR.toFixed(2),
                   cluster_ratio:    +r.tape.clusterRatio.toFixed(3),
                   tape_trades_win:  r.tape.tradesWin,
                   tape_span_sec:    r.tape.spanSec,
                 },
                 reasons_text: [
                   `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${r.setup.impulsePct.toFixed(2)}% (${r.setup.impulseAtr.toFixed(1)}x ATR)`,
-                  `Held ${C.stabBars}m: range ${r.setup.stabRangePct.toFixed(2)}%, compression ${r.setup.compression.toFixed(2)}`,
+                  `Hold: ${r.setup.holdAtr.toFixed(2)} ATR beyond extreme, range ${r.setup.stabRangeAtr.toFixed(2)} ATR, compression ${r.setup.compression.toFixed(2)}`,
                   `Tape: ${r.sideIncl.toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${r.accelSide.toFixed(2)}`,
-                  `Score ${r.score.toFixed(1)} | Risk ${r.riskPct.toFixed(2)}% | Target ${C.rrTarget}R`,
+                  `Score ${r.score.toFixed(1)} | room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | target ${C.rrTarget}R`,
                 ],
               };
             });
@@ -554,7 +596,7 @@ jobs:
               source: 'external_pusher',
               meta: {
                 origin: 'github_actions',
-                strategy: 'reversal-tilt-v2-bidirectional',
+                strategy: 'reversal-tilt-v3-scored',
                 exchange: 'bybit_linear',
                 direction_policy: 'auto_long_short',
                 rr_target: C.rrTarget,
@@ -575,7 +617,7 @@ jobs:
             const txt = await resp.text().catch(() => '');
             log('✅ Push response:', resp.status, txt.slice(0, 300));
 
-            if (!resp.ok) { await saveState(st); return 'push_failed'; } // record nothing on failure
+            if (!resp.ok) { await saveState(st); return 'push_failed'; }
 
             if (PUSH_URL_V2) {
               await fetchT(PUSH_URL_V2, {
@@ -587,7 +629,7 @@ jobs:
 
             for (const r of selected) {
               st.open.push({ id: crypto.randomUUID(), symbol_full: r.symbol, side: r.side,
-                             entry: r.entry, stop: r.stop, tp: r.tp,
+                             entry: r.entry, stop: r.stop, tp: r.tp, score: +r.score.toFixed(2),
                              opened_at: ts, expires_at: ts + C.ttlMin * 60000 });
               st.cooldown[r.symbol] = ts;
             }
@@ -602,7 +644,7 @@ jobs:
               await sleep(C.noSignalDelayMs);   // only re-run when nothing qualified
               await dispatchNextRun();
             }
-            // 'pushed' / 'killed' / 'push_failed': no re-dispatch; cron resumes
+            // 'pushed' / 'killed' / 'push_failed' / 'busy': no re-dispatch, cron resumes
           } catch (e) {
             log('❌ Execution error:', e?.message || e);
             process.exitCode = 1;               // shell fallback sends a heartbeat
