@@ -1,0 +1,442 @@
+name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
+
+on:
+  repository_dispatch:
+    types: [run_X]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ideas-pusher-5m-buyer-incline
+  cancel-in-progress: false
+
+jobs:
+  push-ideas:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Scan 5M Trades & Push Long-Only Ideas
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_PUSH_SECRET: ${{ secrets.WORKER_PUSH_SECRET }}
+          GIST_TOKEN: ${{ secrets.PAT || secrets.GH_PAT || secrets.GIST_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          BYBIT_PROXY: 'https://6uavkdheat.apps.bot-hosting.cloud'
+          BINANCE_PROXY: 'https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet'
+          TOP_N: '2'
+        run: |
+          set -euo pipefail
+
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "[gha] ❌ Missing WORKER_URL secret."
+            exit 1
+          fi
+
+          node - <<'NODE_SCRIPT'
+          const https = require('https');
+          const http = require('http');
+
+          const BYBIT_PROXY = (process.env.BYBIT_PROXY || 'https://6uavkdheat.apps.bot-hosting.cloud').replace(/\/+$/, '');
+          const BINANCE_PROXY = (process.env.BINANCE_PROXY || 'https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet').replace(/\/+$/, '');
+          const WORKER_URL = process.env.WORKER_URL;
+          const WORKER_PUSH_SECRET = process.env.WORKER_PUSH_SECRET || '';
+          const TOP_N = parseInt(process.env.TOP_N || '2', 10);
+          const GITHUB_TOKEN = process.env.GIST_TOKEN || process.env.GITHUB_TOKEN || '';
+          const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
+
+          const MIN_2H_RANGE_PCT = 2.0;       // Minimum 2h high/low range
+          const ABSORPTION_TARGET_PCT = 75.0; // Benchmark for same-price concentration
+          const MIN_SCORE_THRESHOLD = 50.0;   // Hard threshold to qualify
+
+          function fetchJson(url, options = {}) {
+            return new Promise((resolve, reject) => {
+              const u = new URL(url);
+              const client = u.protocol === 'http:' ? http : https;
+              const req = client.request(u, {
+                method: options.method || 'GET',
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (GitHubActions-5MBuyerIncline-LongOnly)',
+                  'Accept': 'application/json',
+                  ...(options.headers || {})
+                },
+                timeout: options.timeout || 10000
+              }, (res) => {
+                let data = '';
+                res.on('data', chunk => data += chunk);
+                res.on('end', () => {
+                  try {
+                    const parsed = JSON.parse(data);
+                    resolve({ status: res.statusCode, data: parsed, raw: data });
+                  } catch (e) {
+                    resolve({ status: res.statusCode, data: null, raw: data });
+                  }
+                });
+              });
+              req.on('error', reject);
+              req.on('timeout', () => {
+                req.destroy();
+                reject(new Error(`Timeout fetching ${url}`));
+              });
+              if (options.body) {
+                req.write(typeof options.body === 'string' ? options.body : JSON.stringify(options.body));
+              }
+              req.end();
+            });
+          }
+
+          async function triggerNewRunX() {
+            if (!GITHUB_TOKEN || !GITHUB_REPOSITORY) {
+              console.log("[gha] ⚠️ GITHUB_TOKEN or GITHUB_REPOSITORY not provided. Cannot auto-trigger run_X.");
+              return;
+            }
+
+            console.log(`[gha] ⚡ [AUTO-RELOAD] Immediately dispatching 'run_X' to ${GITHUB_REPOSITORY}...`);
+
+            // Method 1: repository_dispatch
+            try {
+              const dispatchUrl = `https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches`;
+              const res = await fetchJson(dispatchUrl, {
+                method: 'POST',
+                headers: {
+                  'Authorization': `Bearer ${GITHUB_TOKEN}`,
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'Content-Type': 'application/json'
+                },
+                body: {
+                  event_type: 'run_X',
+                  client_payload: {
+                    reason: 'score_below_50_retrigger',
+                    timestamp: Date.now()
+                  }
+                }
+              });
+
+              if (res.status === 204) {
+                console.log("[gha] ✅ Successfully triggered 'run_X' via repository_dispatch.");
+                return;
+              } else {
+                console.log(`[gha] ⚠️ repository_dispatch status ${res.status}: ${res.raw}`);
+              }
+            } catch (err) {
+              console.log(`[gha] ⚠️ repository_dispatch failed: ${err.message}`);
+            }
+
+            // Method 2: workflow_dispatch fallback
+            try {
+              const workflowUrl = `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/ideas.yml/dispatches`;
+              const res2 = await fetchJson(workflowUrl, {
+                method: 'POST',
+                headers: {
+                  'Authorization': `Bearer ${GITHUB_TOKEN}`,
+                  'Accept': 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'Content-Type': 'application/json'
+                },
+                body: { ref: 'main' }
+              });
+
+              if (res2.status === 204) {
+                console.log("[gha] ✅ Successfully triggered workflow via workflow_dispatch.");
+              } else {
+                console.log(`[gha] ⚠️ workflow_dispatch status ${res2.status}: ${res2.raw}`);
+                console.log("[gha] 💡 Note: If you received 404, please add a repository secret named 'PAT' with 'repo' and 'workflow' scope.");
+              }
+            } catch (err) {
+              console.log(`[gha] ⚠️ workflow_dispatch fallback failed: ${err.message}`);
+            }
+          }
+
+          async function getBinanceUsdtUniverse() {
+            console.log(`[gha] 📡 Fetching Binance Futures universe via proxy (${BINANCE_PROXY})...`);
+            const url = `${BINANCE_PROXY}/fapi/v1/exchangeInfo`;
+            const res = await fetchJson(url);
+            if (!res.data || !Array.isArray(res.data.symbols)) {
+              throw new Error(`Failed to fetch Binance exchangeInfo: status ${res.status}`);
+            }
+            const activeSet = new Set();
+            for (const s of res.data.symbols) {
+              if (s.quoteAsset === 'USDT' && s.contractType === 'PERPETUAL' && s.status === 'TRADING') {
+                activeSet.add(s.symbol);
+              }
+            }
+            console.log(`[gha] ✅ Binance USDT futures pairs found: ${activeSet.size}`);
+            return activeSet;
+          }
+
+          async function getBybitLinearTickers() {
+            console.log(`[gha] 📡 Fetching Bybit linear universe via proxy (${BYBIT_PROXY})...`);
+            const url = `${BYBIT_PROXY}/v5/market/tickers?category=linear`;
+            const res = await fetchJson(url);
+            if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list)) {
+              throw new Error(`Failed to fetch Bybit tickers: ${JSON.stringify(res.data)}`);
+            }
+            return res.data.result.list;
+          }
+
+          async function getBybit2hRange(symbol) {
+            try {
+              const url = `${BYBIT_PROXY}/v5/market/kline?category=linear&symbol=${symbol}&interval=15&limit=8`;
+              const res = await fetchJson(url);
+              if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list) || res.data.result.list.length < 4) {
+                return null;
+              }
+              const klines = res.data.result.list;
+              let highest = -Infinity;
+              let lowest = Infinity;
+              for (const k of klines) {
+                const high = parseFloat(k[2]);
+                const low = parseFloat(k[3]);
+                if (!isNaN(high) && high > highest) highest = high;
+                if (!isNaN(low) && low < lowest) lowest = low;
+              }
+              if (lowest <= 0 || highest <= lowest) return null;
+              const rangePct = ((highest - lowest) / lowest) * 100;
+              const lastClose = parseFloat(klines[0][4]);
+              return { rangePct, highest, lowest, lastClose };
+            } catch (e) {
+              return null;
+            }
+          }
+
+          async function getBybit5mTradesAndBuyerIncline(symbol) {
+            try {
+              const url = `${BYBIT_PROXY}/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`;
+              const res = await fetchJson(url);
+              if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list) || res.data.result.list.length === 0) {
+                return null;
+              }
+
+              const trades = res.data.result.list;
+              const now = Date.now();
+              const fiveMinAgo = now - (5 * 60 * 1000);
+
+              const trades5m = trades.filter(t => parseInt(t.time, 10) >= fiveMinAgo);
+              if (trades5m.length < 15) return null;
+
+              const priceCounts = {};
+              let maxSamePriceCount = 0;
+              let dominantPrice = parseFloat(trades5m[0].price);
+
+              let buyCount = 0;
+              let sellCount = 0;
+              let buyVolumeUsd = 0;
+              let sellVolumeUsd = 0;
+
+              for (const t of trades5m) {
+                const pStr = t.price;
+                const pNum = parseFloat(pStr);
+                const size = parseFloat(t.size) || 0;
+                const notional = pNum * size;
+
+                priceCounts[pStr] = (priceCounts[pStr] || 0) + 1;
+                if (priceCounts[pStr] > maxSamePriceCount) {
+                  maxSamePriceCount = priceCounts[pStr];
+                  dominantPrice = pNum;
+                }
+
+                const side = String(t.side || '').toLowerCase();
+                if (side === 'buy') {
+                  buyCount++;
+                  buyVolumeUsd += notional;
+                } else {
+                  sellCount++;
+                  sellVolumeUsd += notional;
+                }
+              }
+
+              const totalTrades = trades5m.length;
+              const clusterRatio = maxSamePriceCount / totalTrades;
+              const proximityPct = (clusterRatio / (ABSORPTION_TARGET_PCT / 100)) * 100;
+
+              const totalCount = buyCount + sellCount || 1;
+              const totalVolumeUsd = buyVolumeUsd + sellVolumeUsd || 1;
+              const buyCountRatio = buyCount / totalCount;
+              const buyVolRatio = buyVolumeUsd / totalVolumeUsd;
+              const overallBuyIncline = (buyVolRatio * 0.60) + (buyCountRatio * 0.40);
+
+              return {
+                totalTrades5m: totalTrades,
+                maxSamePriceCount,
+                dominantPrice,
+                clusterRatio: clusterRatio * 100,
+                proximityPct,
+                buyCountRatio: buyCountRatio * 100,
+                buyVolRatio: buyVolRatio * 100,
+                overallBuyIncline: overallBuyIncline * 100
+              };
+            } catch (e) {
+              return null;
+            }
+          }
+
+          async function main() {
+            const binanceUniverse = await getBinanceUsdtUniverse();
+            const bybitTickers = await getBybitLinearTickers();
+
+            const sharedTickers = bybitTickers.filter(t => {
+              return t.symbol.endsWith('USDT') &&
+                     t.status === 'Trading' &&
+                     binanceUniverse.has(t.symbol);
+            });
+
+            console.log(`[gha] ✅ Shared universe (Binance ∩ Bybit): ${sharedTickers.length} active USDT perpetuals.`);
+
+            sharedTickers.sort((a, b) => parseFloat(b.turnover24h || 0) - parseFloat(a.turnover24h || 0));
+            const topLiquid = sharedTickers.slice(0, 100);
+
+            console.log(`[gha] 🔍 Evaluating 2h high/low range to extract TOP 20 qualified coins...`);
+            const candidatesWithRange = [];
+
+            for (const item of topLiquid) {
+              const rangeInfo = await getBybit2hRange(item.symbol);
+              if (rangeInfo && rangeInfo.rangePct >= MIN_2H_RANGE_PCT) {
+                candidatesWithRange.push({
+                  symbol: item.symbol,
+                  range2h: rangeInfo.rangePct,
+                  lastClose: rangeInfo.lastClose,
+                  turnover24h: parseFloat(item.turnover24h || 0),
+                  lastPrice: parseFloat(item.lastPrice || rangeInfo.lastClose)
+                });
+              }
+              if (candidatesWithRange.length >= 20) break;
+            }
+
+            console.log(`[gha] ✅ Extracted TOP ${candidatesWithRange.length} shared coins with 2h range >= ${MIN_2H_RANGE_PCT}%.`);
+
+            if (candidatesWithRange.length === 0) {
+              console.log("[gha] 🛑 No coins met 2h range >= 2%. Triggering immediate run_X re-dispatch...");
+              await triggerNewRunX();
+              process.exit(0);
+            }
+
+            console.log(`[gha] 🔍 Checking TOP ${candidatesWithRange.length} candidate coins for 5M buyer incline & price proximity...`);
+            const scoredCandidates = [];
+
+            for (const cand of candidatesWithRange) {
+              const tradeStats = await getBybit5mTradesAndBuyerIncline(cand.symbol);
+              if (!tradeStats) continue;
+
+              const isBuyerIncline = tradeStats.overallBuyIncline > 50.0;
+              let buyerMultiplier = 1.0;
+              let buyerBonus = 0;
+
+              if (isBuyerIncline) {
+                const excess = (tradeStats.overallBuyIncline - 50.0) / 100.0;
+                buyerMultiplier = 1.0 + (excess * 2.0); // e.g. 65% buy => 1.0 + 0.30 = 1.30x
+                buyerBonus = (tradeStats.overallBuyIncline - 50.0) * 0.50;
+              } else {
+                buyerMultiplier = 0.85; // discount if sell-heavy
+              }
+
+              const combinedScore = (tradeStats.proximityPct * buyerMultiplier) + buyerBonus + (cand.range2h * 0.01);
+
+              scoredCandidates.push({
+                symbol: cand.symbol,
+                direction: 'LONG',
+                combinedScore: Math.round(combinedScore * 100) / 100,
+                proximityPct: Math.round(tradeStats.proximityPct * 10) / 10,
+                clusterRatio: Math.round(tradeStats.clusterRatio * 10) / 10,
+                overallBuyIncline: Math.round(tradeStats.overallBuyIncline * 10) / 10,
+                buyerMultiplier: Math.round(buyerMultiplier * 100) / 100,
+                isBuyerIncline,
+                maxSamePriceCount: tradeStats.maxSamePriceCount,
+                totalTrades5m: tradeStats.totalTrades5m,
+                dominantPrice: tradeStats.dominantPrice,
+                lastPrice: cand.lastPrice,
+                range2h: Math.round(cand.range2h * 100) / 100
+              });
+            }
+
+            scoredCandidates.sort((a, b) => b.combinedScore - a.combinedScore);
+
+            console.log(`[gha] 🏆 Evaluated Top Candidates (Ranked by Proximity + Buyer Incline):`);
+            scoredCandidates.forEach((c, idx) => {
+              const inclineBadge = c.isBuyerIncline
+                ? `🔥 BUY INCLINE: ${c.overallBuyIncline}% (x${c.buyerMultiplier})`
+                : `❄️ Sell Heavy: ${c.overallBuyIncline}%`;
+              console.log(`[gha]    ${idx + 1}. ${c.symbol} | ${c.direction} | ClusterRatio: ${c.clusterRatio}% | Proximity: ${c.proximityPct}% | ${inclineBadge} | 2hRange: ${c.range2h}% | Score: ${c.combinedScore}`);
+            });
+
+            // HARD THRESHOLD: MUST BE >= 50
+            const qualifiedAbove50 = scoredCandidates.filter(c => c.combinedScore >= MIN_SCORE_THRESHOLD);
+
+            if (qualifiedAbove50.length === 0) {
+              const bestScore = scoredCandidates.length > 0 ? scoredCandidates[0].combinedScore : 0;
+              console.log(`[gha] 🛑 [THRESHOLD NOT MET] Best score was ${bestScore}, which is below ${MIN_SCORE_THRESHOLD}.`);
+              console.log(`[gha] 🚫 SENDING NOTHING TO WORKER.`);
+              await triggerNewRunX();
+              process.exit(0);
+            }
+
+            console.log(`[gha] 🎯 [QUALIFIED] Found ${qualifiedAbove50.length} candidate(s) with Score >= ${MIN_SCORE_THRESHOLD}!`);
+            const topPicks = qualifiedAbove50.slice(0, TOP_N);
+
+            const ideas = [];
+            for (const pick of topPicks) {
+              const entryMid = pick.dominantPrice > 0 ? pick.dominantPrice : pick.lastPrice;
+              const tpF = 0.015;
+              const slF = 0.010;
+              const tpAbs = entryMid * (1 + tpF);
+              const slAbs = entryMid * (1 - slF);
+
+              ideas.push({
+                id: `idea-${pick.symbol.toLowerCase()}-long-${Date.now()}`,
+                symbol: pick.symbol,
+                side: "long",
+                entry_mid: entryMid,
+                entry_limit: entryMid,
+                tp_abs: tpAbs,
+                sl_abs: slAbs,
+                confidence: Math.min(0.99, pick.combinedScore / 100),
+                source: "5M_BUYER_INCLINE_PROXIMITY_LONG_ONLY",
+                time: new Date().toISOString(),
+                meta: {
+                  combinedScore: pick.combinedScore,
+                  proximityPct: pick.proximityPct,
+                  clusterRatio: pick.clusterRatio,
+                  overallBuyIncline: pick.overallBuyIncline,
+                  dominantPrice: pick.dominantPrice,
+                  samePriceTradesCount: pick.maxSamePriceCount,
+                  totalTrades5m: pick.totalTrades5m,
+                  range2h: pick.range2h
+                }
+              });
+            }
+
+            console.log(`[gha] 📦 Pushing ${ideas.length} strictly LONG ideas to Worker: ${WORKER_URL}...`);
+            const pushRes = await fetchJson(WORKER_URL, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(WORKER_PUSH_SECRET ? { 'X-Worker-Secret': WORKER_PUSH_SECRET } : {})
+              },
+              body: { ideas }
+            });
+
+            console.log(`[gha] 📥 Worker Response Status: ${pushRes.status}`);
+            console.log(`[gha] 📥 Worker Response Body: ${pushRes.raw}`);
+            console.log(`[gha] 🚀 Ideas push completed successfully.`);
+          }
+
+          main().catch(err => {
+            console.error(`[gha] ❌ Fatal Error:`, err);
+            process.exit(1);
+          });
+          NODE_SCRIPT
+
+          if [ $? -eq 0 ]; then
+            exit 0
+          fi
