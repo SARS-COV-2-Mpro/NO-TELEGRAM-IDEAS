@@ -1,3 +1,4 @@
+0
 name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
 on:
   repository_dispatch:
