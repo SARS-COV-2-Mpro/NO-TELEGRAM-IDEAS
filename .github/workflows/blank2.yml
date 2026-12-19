@@ -1,7 +1,6 @@
 name: Ideas Pusher v2 (Auto Long/Short · Reversal Tilt · RR 3:1)
 on:
-  schedule:
-    - cron: "*/10 * * * *"
+
   repository_dispatch:
     types: [run_X]
   workflow_dispatch: {}
@@ -30,6 +29,7 @@ jobs:
       RR_TARGET: "3"
       MIN_TRADES_3M: "25"
       KILL_SWITCH_ENABLED: "true"
+      NO_SIGNAL_DELAY_MS: "300000"
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -54,7 +54,7 @@ jobs:
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
 
-          const UA            = 'gh-actions-sniper/2.0.0';
+          const UA            = 'gh-actions-sniper/2.1.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
           const PUSH_URL      = env('WORKER_PUSH_URL', '');
@@ -89,6 +89,7 @@ jobs:
             tiltMin:         num('TILT_MIN', 50.5),
             tiltMax:         num('TILT_MAX', 58),
             maxTapeAgeSec:   num('MAX_TAPE_AGE_SEC', 30),
+            minTapeSpanSec:  num('MIN_TAPE_SPAN_SEC', 45),
             // Phase 3: risk / reward
             rrTarget:        num('RR_TARGET', 3),
             minRiskPct:      num('MIN_RISK_PCT', 0.30),
@@ -102,7 +103,7 @@ jobs:
             maxOpen:         num('MAX_OPEN_SIGNALS', 3),
             killEnabled:     flag('KILL_SWITCH_ENABLED', true),
             killMinSample:   num('KILL_MIN_SAMPLE', 30),
-            noSignalDelayMs: num('NO_SIGNAL_DELAY_MS', 60000),
+            noSignalDelayMs: num('NO_SIGNAL_DELAY_MS', 300000),
           };
 
           /* ───────────────────────── HELPERS ───────────────────────── */
@@ -238,24 +239,30 @@ jobs:
             return { incl: (vr * 0.6 + cr * 0.4) * 100, n: trades.length };
           }
 
+          // Returns { reject } on failure, or tape metrics on success
           async function tapeFlow(symbol, now) {
             const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
-            if (!Array.isArray(r?.list) || r.list.length === 0) return null;
+            if (!Array.isArray(r?.list) || r.list.length === 0) return { reject: 'no_tape' };
+
             const trades = r.list
               .map(t => ({ p: +t.price, q: +t.size || 0, buy: String(t.side).toLowerCase() === 'buy', t: +t.time }))
               .filter(t => t.p > 0 && t.t > 0);
-            if (trades.length < C.minTrades3m) return null;
+            if (trades.length < C.minTrades3m) return { reject: 'few_trades' };
 
-            const newest  = trades.reduce((a, b) => (b.t > a.t ? b : a));
+            const newest = trades.reduce((a, b) => (b.t > a.t ? b : a));
+            if (now - newest.t > C.maxTapeAgeSec * 1000) return { reject: 'stale_tape' };
+
             const oldestT = Math.min(...trades.map(t => t.t));
-            if (now - newest.t > C.maxTapeAgeSec * 1000) return null; // stale tape
-            if (oldestT > now - 120000) return null;                  // <2 min of tape → unreliable
+            const spanSec = (now - oldestT) / 1000;
+            if (spanSec < C.minTapeSpanSec) return { reject: 'short_tape' };
 
-            const winStart   = now - C.tiltWindowSec * 1000;
-            const accelStart = now - C.accelWindowSec * 1000;
-            const win   = trades.filter(t => t.t >= winStart);
-            if (win.length < C.minTrades3m) return null;
+            // Use the tape that exists: up to tiltWindowSec, never more than the span we have
+            const windowSec = Math.min(C.tiltWindowSec, spanSec);
+            const accelSec  = Math.min(C.accelWindowSec, windowSec / 3);
+            const win       = trades.filter(t => t.t >= now - windowSec * 1000);
+            if (win.length < 10) return { reject: 'few_window_trades' };
 
+            const accelStart = now - accelSec * 1000;
             const tilt  = inclineOf(win);
             const accel = inclineOf(win.filter(t => t.t >= accelStart));
             const prior = inclineOf(win.filter(t => t.t < accelStart));
@@ -268,37 +275,37 @@ jobs:
 
             return {
               lastPrice:    newest.p,
-              tiltIncl:     tilt.incl,                                        // buy-side incline (%)
+              tiltIncl:     tilt.incl,                                  // buy-side incline (%)
               accelDelta:   accel.n >= 5 && prior.n >= 5 ? accel.incl - prior.incl : 0,
               clusterRatio: domCount / win.length,
               tradesWin:    win.length,
+              spanSec:      +spanSec.toFixed(0),
             };
           }
 
           /* ───────── PHASE 3: gates, risk plan, score ───────── */
+          // Returns { reject } on failure, or a scored candidate on success
           function evaluate(setup, tape) {
             const L = setup.side === 'long';
-            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;   // trade-side incline
+            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;
             const accelSide = L ? tape.accelDelta : -tape.accelDelta;
 
-            // Hard gates
-            if (sideIncl < C.tiltMin || sideIncl > C.tiltMax) return null; // slight tilt only
-            if (accelSide < 0) return null;                                // must be building
-            if (L  && tape.lastPrice < setup.stabLo) return null;          // hold broken
-            if (!L && tape.lastPrice > setup.stabHi) return null;
+            if (sideIncl < C.tiltMin || sideIncl > C.tiltMax) return { reject: 'tilt_band' };
+            if (accelSide < 0) return { reject: 'accel_negative' };
+            if (L  && tape.lastPrice < setup.stabLo) return { reject: 'hold_broken' };
+            if (!L && tape.lastPrice > setup.stabHi) return { reject: 'hold_broken' };
 
             const entry  = tape.lastPrice;
             const buffer = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
             const stop   = L ? setup.stabLo * (1 - buffer) : setup.stabHi * (1 + buffer);
             const riskPct = (Math.abs(entry - stop) / entry) * 100;
             const minRisk = Math.max(C.minRiskPct, C.costPct * 2.5);
-            if (riskPct < minRisk || riskPct > C.maxRiskPct) return null;
+            if (riskPct < minRisk || riskPct > C.maxRiskPct) return { reject: 'risk_range' };
 
             const rewardPct = riskPct * C.rrTarget;
             const tp = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
-            if (L ? tp > setup.hi : tp < setup.lo) return null;            // unrealistic target
+            if (L ? tp > setup.hi : tp < setup.lo) return { reject: 'target_beyond_structure' };
 
-            // Score (0–100)
             const parts = {
               impulse:     clamp((setup.impulseAtr - C.minImpulseAtr) / (C.minImpulseAtr * 2), 0, 1) * 20,
               compression: clamp(1 - setup.compression / C.maxCompression, 0, 1) * 15,
@@ -450,12 +457,17 @@ jobs:
             }
             log(`📐 Pass 1: ${setups.length} structural setups (impulse → hold → location)`);
 
-            // Pass 2 — tape confirmation, score, best side per symbol
+            // Pass 2 — tape confirmation, score, best side per symbol; count every rejection
             const best = new Map();
+            const rejects = {};
+            const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
             for (let i = 0; i < setups.length; i += 8) {
               const res = await Promise.all(setups.slice(i, i + 8).map(async s => {
                 const tape = await tapeFlow(s.symbol, Date.now());
-                return tape ? evaluate(s, tape) : null;
+                if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
+                const ev = evaluate(s, tape);
+                if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
+                return ev;
               }));
               for (const r of res) {
                 if (!r) continue;
@@ -464,6 +476,7 @@ jobs:
               }
               await sleep(150);
             }
+            log(`🔎 Pass 2 rejects: ${JSON.stringify(rejects)}`);
             const ranked = [...best.values()].sort((a, b) => b.score - a.score);
 
             log('🏆 Ranked candidates:');
@@ -523,7 +536,8 @@ jobs:
                   side_incline_pct: +r.sideIncl.toFixed(2),
                   accel_delta:      +r.accelSide.toFixed(2),
                   cluster_ratio:    +r.tape.clusterRatio.toFixed(3),
-                  tape_trades_3m:   r.tape.tradesWin,
+                  tape_trades_win:  r.tape.tradesWin,
+                  tape_span_sec:    r.tape.spanSec,
                 },
                 reasons_text: [
                   `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${r.setup.impulsePct.toFixed(2)}% (${r.setup.impulseAtr.toFixed(1)}x ATR)`,
