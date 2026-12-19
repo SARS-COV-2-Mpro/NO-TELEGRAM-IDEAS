@@ -1,3 +1,4 @@
+0
 name: Ideas Pusher (Reversal Accumulation — Drop + Stable + Tilt)
 on:
   repository_dispatch:
