@@ -1,4 +1,4 @@
-name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
+name: Ideas Pusher (Reversal Accumulation — Drop + Stable + Tilt)
 on:
   repository_dispatch:
     types: [run_X]
@@ -24,16 +24,24 @@ jobs:
       NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
       BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
       BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
-      MIN_2H_RANGE_PCT: "2.0" # 2-hour range >= 2%
-      TARGET_ABSORPTION_PCT: "75.0" # >= 75% same-price benchmark
-      MIN_TRADES_5M: "15"
-      MIN_SCORE_THRESHOLD: "50.0" # Minimum score required to send
+      MIN_TURNOVER_24H: "200000"    # Minimum 24h turnover in USD
+      MIN_DROP_PCT: "0.6"           # Phase 1: prior drop must be >= 0.6%
+      MAX_DROP_PCT: "8.0"           # Phase 1: ignore violent crashes > 8%
+      DROP_LOOKBACK_MIN: "15"       # How far back to look for the high (minutes)
+      DROP_LOOKBACK_MAX: "35"       # Lookback window end (minutes ago)
+      MAX_STABILITY_PCT: "0.25"     # Phase 2: last 2min range must be <= 0.25%
+      MIN_STABILITY_TRADES: "10"    # Phase 2: need at least 10 trades in last 2min
+      BUY_TILT_CENTER: "54"         # Phase 3: bell curve center (sweet spot %)
+      BUY_TILT_WIDTH: "6"           # Phase 3: bell curve width
+      MIN_TRADES_5M: "15"           # Minimum trades in last 5 minutes
+      MIN_SCORE_THRESHOLD: "50.0"   # Gate: must score >= 50 to push
+      COOLDOWN_MS_OVERRIDE: "1500000" # 25 min cooldown in ms
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Run pusher (always-push + clear logs)
+      - name: Run pusher
         shell: bash
         run: |
           set -euo pipefail
@@ -47,46 +55,61 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          const UA = "gh-actions-buyer-incline/8.0.0";
-          const BYBIT_PROXY = (process.env.BYBIT_PROXY || "https://6uavkdheat.apps.bot-hosting.cloud").replace(/\/+$/, "");
-          const BINANCE_PROXY = (process.env.BINANCE_PROXY || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet").replace(/\/+$/, "");
+          // ─── Config ───────────────────────────────────────────────────────────
+          const UA               = "gh-actions-reversal-accum/1.0.0";
+          const BYBIT_PROXY      = (process.env.BYBIT_PROXY  || "").replace(/\/+$/, "");
+          const BINANCE_PROXY    = (process.env.BINANCE_PROXY || "").replace(/\/+$/, "");
+          const PUSH_URL         = process.env.WORKER_PUSH_URL || "";
+          const PUSH_TOKEN       = process.env.PUSH_TOKEN || "";
+          const PUSH_URL_V2      = process.env.WORKER_PUSH_URL_V2 || "";
+          const GIST_TOKEN       = process.env.GIST_TOKEN || "";
+          const GIST_ID          = process.env.GIST_ID || "";
+          const GITHUB_TOKEN     = process.env.GITHUB_TOKEN || "";
+          const GITHUB_REPOSITORY= process.env.GITHUB_REPOSITORY || "";
+          const TOP_N            = Number(process.env.TOP_N            || "3");
+          const NOTIONAL         = Number(process.env.NOTIONAL_USD     || "300");
+          const MIN_TURNOVER     = Number(process.env.MIN_TURNOVER_24H  || "200000");
+          const MIN_DROP_PCT     = Number(process.env.MIN_DROP_PCT      || "0.6");
+          const MAX_DROP_PCT     = Number(process.env.MAX_DROP_PCT      || "8.0");
+          const DROP_LB_MIN      = Number(process.env.DROP_LOOKBACK_MIN || "15");
+          const DROP_LB_MAX      = Number(process.env.DROP_LOOKBACK_MAX || "35");
+          const MAX_STAB_PCT     = Number(process.env.MAX_STABILITY_PCT || "0.25");
+          const MIN_STAB_TRADES  = Number(process.env.MIN_STABILITY_TRADES || "10");
+          const TILT_CENTER      = Number(process.env.BUY_TILT_CENTER   || "54");
+          const TILT_WIDTH       = Number(process.env.BUY_TILT_WIDTH    || "6");
+          const MIN_TRADES_5M    = Number(process.env.MIN_TRADES_5M     || "15");
+          const MIN_SCORE        = Number(process.env.MIN_SCORE_THRESHOLD|| "50.0");
+          const COOLDOWN_MS      = Number(process.env.COOLDOWN_MS_OVERRIDE|| "1500000");
 
-          const PUSH_URL = process.env.WORKER_PUSH_URL || "";
-          const PUSH_TOKEN = process.env.PUSH_TOKEN || "";
-          const PUSH_URL_V2 = process.env.WORKER_PUSH_URL_V2 || "";
-          const GIST_TOKEN = process.env.GIST_TOKEN || "";
-          const GIST_ID = process.env.GIST_ID || "";
-          const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
-          const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || "";
-
-          const TOP_N = Number(process.env.TOP_N || "3");
-          const NOTIONAL = Number(process.env.NOTIONAL_USD || "300");
-          const MIN_2H_RANGE_PCT = Number(process.env.MIN_2H_RANGE_PCT || "2.0");
-          const TARGET_ABSORPTION_PCT = Number(process.env.TARGET_ABSORPTION_PCT || "75.0");
-          const TARGET_ABSORPTION_RATIO = TARGET_ABSORPTION_PCT / 100.0;
-          const MIN_TRADES_5M = Number(process.env.MIN_TRADES_5M || "15");
-          const MIN_SCORE_THRESHOLD = Number(process.env.MIN_SCORE_THRESHOLD || "50.0");
-          const COOLDOWN_MS = 25 * 60 * 1000;
-
-          const log = (...a) => console.log("[gha]", ...a);
-          const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+          const log   = (...a) => console.log("[gha]", ...a);
+          const sleep = (ms)  => new Promise(r => setTimeout(r, ms));
+          const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
           const uuidv4 = () => crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString("hex");
 
+          // ─── Bell Curve (peaks at center, falls off on both sides) ────────────
+          // Used for buy tilt scoring — rewards ~54%, penalises >65% and <50%
+          function bellCurve(value, center, width) {
+            const x = value - center;
+            return Math.exp(-(x * x) / (2 * width * width));
+          }
+
+          // ─── Fetch Helpers ────────────────────────────────────────────────────
           async function fetchWithTimeout(url, opts = {}, ms = 10000) {
             const ac = new AbortController();
-            const t = setTimeout(() => ac.abort(), ms);
+            const t  = setTimeout(() => ac.abort(), ms);
             try {
-              return await fetch(url, { ...opts, signal: ac.signal, headers: { "User-Agent": UA, ...(opts?.headers || {}) } });
-            } finally {
-              clearTimeout(t);
-            }
+              return await fetch(url, {
+                ...opts,
+                signal: ac.signal,
+                headers: { "User-Agent": UA, ...(opts?.headers || {}) }
+              });
+            } finally { clearTimeout(t); }
           }
 
           async function getBybitJSON(path) {
-            const endpoints = [BYBIT_PROXY, "https://api.bybit.com"];
-            for (const base of endpoints) {
+            for (const base of [BYBIT_PROXY, "https://api.bybit.com"]) {
               try {
-                const r = await fetchWithTimeout(`${base}${path}`, {}, 8000);
+                const r = await fetchWithTimeout(`${base}${path}`, {}, 9000);
                 if (r?.ok) return await r.json();
               } catch {}
             }
@@ -94,414 +117,467 @@ jobs:
           }
 
           async function getBinanceJSON(path) {
-            const endpoints = [BINANCE_PROXY, "https://testnet.binancefuture.com", "https://fapi.binance.com"];
-            for (const base of endpoints) {
+            for (const base of [BINANCE_PROXY, "https://fapi.binance.com"]) {
               try {
-                const r = await fetchWithTimeout(`${base}${path}`, {}, 8000);
+                const r = await fetchWithTimeout(`${base}${path}`, {}, 9000);
                 if (r?.ok) return await r.json();
               } catch {}
             }
             return null;
           }
 
-          // ---------- Trigger Immediate Re-Run (run_X) ----------
+          // ─── Self-Dispatch ────────────────────────────────────────────────────
           async function triggerImmediateRunX() {
             const token = GIST_TOKEN || GITHUB_TOKEN;
             if (!GITHUB_REPOSITORY || !token) {
-              log("⚠️ Cannot dispatch run_X: GITHUB_REPOSITORY or Token missing.");
+              log("⚠️ Cannot dispatch run_X: repo or token missing.");
               return;
             }
-
-            log(`⚡ [AUTO-RELOAD] Immediately dispatching 'run_X' to ${GITHUB_REPOSITORY}...`);
+            log(`⚡ [AUTO-RELOAD] Dispatching next run_X ...`);
             try {
-              const url = `https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches`;
-              const resp = await fetchWithTimeout(url, {
-                method: "POST",
-                headers: {
-                  "Accept": "application/vnd.github+json",
-                  "Authorization": `Bearer ${token}`,
-                  "Content-Type": "application/json",
-                  "User-Agent": UA
-                },
-                body: JSON.stringify({ event_type: "run_X" })
-              }, 10000);
-
-              if (resp.status === 204 || resp.ok) {
-                log("🚀 Successfully triggered immediate next run_X!");
-              } else {
+              const resp = await fetchWithTimeout(
+                `https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches`,
+                {
+                  method: "POST",
+                  headers: {
+                    Accept: "application/vnd.github+json",
+                    Authorization: `Bearer ${token}`,
+                    "Content-Type": "application/json",
+                    "User-Agent": UA
+                  },
+                  body: JSON.stringify({ event_type: "run_X" })
+                }, 10000
+              );
+              if (resp.status === 204 || resp.ok) log("🚀 Next run_X triggered.");
+              else {
                 const txt = await resp.text().catch(() => "");
-                log(`⚠️ Re-trigger response status ${resp.status}: ${txt}`);
+                log(`⚠️ Dispatch status ${resp.status}: ${txt}`);
               }
-            } catch (e) {
-              log("❌ Error dispatching run_X:", e?.message || e);
-            }
+            } catch (e) { log("❌ Dispatch error:", e?.message || e); }
           }
 
-          // ---------- State / Cooldown (Gist) ----------
-          async function loadGistCooldowns() {
+          // ─── Gist Cooldown Store ──────────────────────────────────────────────
+          async function loadCooldowns() {
             if (!GIST_TOKEN || !GIST_ID) return {};
             try {
-              const r = await fetchWithTimeout(`https://api.github.com/gists/${GIST_ID}`, {
-                headers: { Authorization: `Bearer ${GIST_TOKEN}`, "User-Agent": UA }
-              });
+              const r = await fetchWithTimeout(
+                `https://api.github.com/gists/${GIST_ID}`,
+                { headers: { Authorization: `Bearer ${GIST_TOKEN}`, "User-Agent": UA } }
+              );
               if (!r.ok) return {};
               const g = await r.json();
               const c = g.files?.["state.json"]?.content;
               const s = c ? JSON.parse(c) : {};
               return s.cooldown || {};
-            } catch {
-              return {};
-            }
+            } catch { return {}; }
           }
 
-          async function saveGistCooldowns(cooldown) {
+          async function saveCooldowns(cooldown) {
             if (!GIST_TOKEN || !GIST_ID) return;
             try {
-              await fetchWithTimeout(`https://api.github.com/gists/${GIST_ID}`, {
-                method: "PATCH",
-                headers: {
-                  Authorization: `Bearer ${GIST_TOKEN}`,
-                  "Content-Type": "application/json",
-                  "User-Agent": UA
-                },
-                body: JSON.stringify({ files: { "state.json": { content: JSON.stringify({ cooldown }) } } })
-              }, 10000);
+              await fetchWithTimeout(
+                `https://api.github.com/gists/${GIST_ID}`,
+                {
+                  method: "PATCH",
+                  headers: {
+                    Authorization: `Bearer ${GIST_TOKEN}`,
+                    "Content-Type": "application/json",
+                    "User-Agent": UA
+                  },
+                  body: JSON.stringify({
+                    files: { "state.json": { content: JSON.stringify({ cooldown }) } }
+                  })
+                }, 10000
+              );
             } catch {}
           }
 
-          // ---------- Step 1: Fetch Shared Coins (Binance & Bybit) ----------
+          // ─── Step 1: Shared Universe (Binance ∩ Bybit) ───────────────────────
           async function fetchSharedUniverse() {
-            log(`📡 Fetching Binance Futures universe via proxy (${BINANCE_PROXY})...`);
+            log("📡 Fetching Binance Futures universe...");
             let binanceSymbols = new Set();
             try {
               const bData = await getBinanceJSON("/fapi/v1/exchangeInfo");
               if (Array.isArray(bData?.symbols)) {
                 for (const s of bData.symbols) {
-                  if (s.quoteAsset === "USDT" && s.status === "TRADING") {
+                  if (s.quoteAsset === "USDT" && s.status === "TRADING")
                     binanceSymbols.add(s.symbol);
-                  }
                 }
               }
-            } catch (e) {
-              log("⚠️ Binance exchangeInfo fetch error:", e?.message || e);
-            }
+            } catch (e) { log("⚠️ Binance exchangeInfo error:", e?.message); }
 
+            // Fallback: use 24h ticker
             if (binanceSymbols.size === 0) {
               try {
                 const bTickers = await getBinanceJSON("/fapi/v1/ticker/24hr");
-                if (Array.isArray(bTickers)) {
-                  for (const t of bTickers) {
+                if (Array.isArray(bTickers))
+                  for (const t of bTickers)
                     if (t.symbol.endsWith("USDT")) binanceSymbols.add(t.symbol);
-                  }
-                }
               } catch {}
             }
+            log(`✅ Binance: ${binanceSymbols.size} USDT perps`);
 
-            log(`✅ Binance USDT futures pairs found: ${binanceSymbols.size}`);
-
-            log(`📡 Fetching Bybit linear universe via proxy (${BYBIT_PROXY})...`);
+            log("📡 Fetching Bybit linear universe...");
             const bybitData = await getBybitJSON("/v5/market/tickers?category=linear");
             if (bybitData?.retCode !== 0 || !Array.isArray(bybitData?.result?.list)) {
-              log("❌ Failed to fetch Bybit tickers");
-              return [];
+              log("❌ Failed to fetch Bybit tickers"); return [];
             }
 
             const shared = [];
             for (const t of bybitData.result.list) {
               if (!t.symbol.endsWith("USDT")) continue;
               if (binanceSymbols.size > 0 && !binanceSymbols.has(t.symbol)) continue;
-
-              const last = +t.lastPrice || 0;
-              const turnover24h = +t.turnover24h || 0;
-              const high24h = +t.highPrice24h || 0;
-              const low24h = +t.lowPrice24h || 0;
-
-              if (last <= 0 || turnover24h < 200000) continue;
-              if (low24h > 0 && ((high24h - low24h) / low24h) * 100 < MIN_2H_RANGE_PCT) continue;
-
-              shared.push({
-                symbol: t.symbol,
-                base: t.symbol.replace("USDT", ""),
-                quote: "USDT",
-                lastPrice: last,
-                turnover24h
-              });
+              const last       = +t.lastPrice   || 0;
+              const turnover   = +t.turnover24h  || 0;
+              if (last <= 0 || turnover < MIN_TURNOVER) continue;
+              shared.push({ symbol: t.symbol, lastPrice: last, turnover24h: turnover });
             }
 
             shared.sort((a, b) => b.turnover24h - a.turnover24h);
-            log(`✅ Shared universe (Binance ∩ Bybit): ${shared.length} active USDT perpetuals.`);
+            log(`✅ Shared universe: ${shared.length} active USDT perpetuals`);
             return shared;
           }
 
-          // ---------- Step 2: 2-Hour Range Filter (>= 2%) ----------
-          async function get2hRangePct(symbol) {
+          // ─── Step 2: Phase 1 — Prior Drop Detection via 1-min Klines ─────────
+          //
+          //  Bybit v5 kline returns descending (newest first):
+          //    candles[0]  = current (possibly incomplete) 1-min candle
+          //    candles[1]  = 1 min ago (complete)
+          //    candles[N]  = N min ago
+          //
+          //  We look at candles[DROP_LB_MIN..DROP_LB_MAX] to find the
+          //  peak HIGH before the drop, then compare to recent close.
+          //
+          async function analyzeDropPhase(symbol, lastPrice) {
             try {
-              const res = await getBybitJSON(`/v5/market/kline?category=linear&symbol=${symbol}&interval=60&limit=2`);
-              if (res?.retCode !== 0 || !Array.isArray(res?.result?.list) || res.result.list.length < 2) return 0;
-              const candles = res.result.list;
-              const highs = candles.map(c => +c[2]);
-              const lows = candles.map(c => +c[3]);
-              const maxHigh = Math.max(...highs);
-              const minLow = Math.min(...lows);
-              if (minLow <= 0) return 0;
-              return ((maxHigh - minLow) / minLow) * 100;
-            } catch {
-              return 0;
-            }
-          }
-
-          async function filterTop20By2hVolatility(candidates) {
-            const toScan = candidates.slice(0, 60);
-            log(`🔍 Evaluating 2h high/low range to extract TOP 20 qualified coins...`);
-            const qualified = [];
-            const BATCH = 12;
-
-            for (let i = 0; i < toScan.length; i += BATCH) {
-              const slice = toScan.slice(i, i + BATCH);
-              const ranges = await Promise.all(slice.map(async s => {
-                const range2h = await get2hRangePct(s.symbol);
-                return { ...s, range2h };
-              }));
-
-              for (const r of ranges) {
-                if (r.range2h >= MIN_2H_RANGE_PCT) {
-                  qualified.push(r);
-                }
-              }
-              await sleep(120);
-            }
-
-            const top20 = qualified.slice(0, 20);
-            log(`✅ Extracted TOP ${top20.length} shared coins with 2h range >= ${MIN_2H_RANGE_PCT}%.`);
-            return top20;
-          }
-
-          // ---------- Step 3: Deep 5M Inspection (Absorption + Buyer Incline) ----------
-          async function inspect5mTradeFlow(symbol, range2h) {
-            try {
-              const res = await getBybitJSON(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
+              const limit = DROP_LB_MAX + 2; // fetch enough candles
+              const res = await getBybitJSON(
+                `/v5/market/kline?category=linear&symbol=${symbol}&interval=1&limit=${limit}`
+              );
               if (res?.retCode !== 0 || !Array.isArray(res?.result?.list)) return null;
+              const candles = res.result.list; // descending
+              if (candles.length < DROP_LB_MAX) return null;
 
+              // Recent price: close of the last complete 1-min candle
+              const recentClose = +candles[1][4];
+
+              // Lookback window: candles DROP_LB_MIN to DROP_LB_MAX (minutes ago)
+              const windowCandles = candles.slice(DROP_LB_MIN, DROP_LB_MAX + 1);
+              const pastHighs     = windowCandles.map(c => +c[2]); // index 2 = high
+              const pastHigh      = Math.max(...pastHighs);
+
+              if (pastHigh <= 0 || recentClose <= 0) return null;
+
+              const dropPct = ((pastHigh - recentClose) / pastHigh) * 100;
+
+              // Must have dropped at least MIN_DROP_PCT but not a catastrophic crash
+              if (dropPct < MIN_DROP_PCT || dropPct > MAX_DROP_PCT) return null;
+
+              // Extra check: last 5 candles (most recent activity) must NOT still
+              // be falling hard — we want it to have already slowed down
+              const last5Closes = candles.slice(1, 6).map(c => +c[4]);
+              const last5Drop   = ((last5Closes[4] - last5Closes[0]) / last5Closes[4]) * 100;
+              // If still dropping > 0.5% in last 5 min, skip — too early
+              if (last5Drop > 0.5) return null;
+
+              return { dropPct, pastHigh, recentClose };
+            } catch { return null; }
+          }
+
+          // ─── Step 3: Phase 2 + 3 — Stability & Tilt via Recent Trades ────────
+          //
+          //  Phase 2 — Stability: price range in last 2 minutes must be tiny
+          //  Phase 3 — Tilt:      buy incline 50–58% sweet spot (bell curve)
+          //
+          async function analyzeTradeFlow(symbol) {
+            try {
+              const res = await getBybitJSON(
+                `/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`
+              );
+              if (res?.retCode !== 0 || !Array.isArray(res?.result?.list)) return null;
               const trades = res.result.list;
-              const fiveMinAgo = Date.now() - (5 * 60 * 1000);
-              const trades5m = trades.filter(t => (+t.time >= fiveMinAgo));
 
-              if (trades5m.length < MIN_TRADES_5M) return null;
+              const now       = Date.now();
+              const fiveMinAgo = now - 5 * 60 * 1000;
+              const twoMinAgo  = now - 2 * 60 * 1000;
 
-              const totalTrades = trades5m.length;
+              const trades5m  = trades.filter(t => +t.time >= fiveMinAgo);
+              const trades2m  = trades.filter(t => +t.time >= twoMinAgo);
+
+              if (trades5m.length < MIN_TRADES_5M)   return null;
+              if (trades2m.length < MIN_STAB_TRADES)  return null;
+
+              // ── Phase 2: Stability Check (last 2 min) ──────────────────────
+              const prices2m  = trades2m.map(t => +t.price);
+              const high2m    = Math.max(...prices2m);
+              const low2m     = Math.min(...prices2m);
+              const stabilityPct = low2m > 0 ? ((high2m - low2m) / low2m) * 100 : 999;
+
+              if (stabilityPct > MAX_STAB_PCT) return null; // too volatile = not stable yet
+
+              // ── Phase 3: Buyer Tilt (last 5 min) ──────────────────────────
+              let buyTradesCount  = 0;
+              let sellTradesCount = 0;
+              let buyVolumeUSD    = 0;
+              let sellVolumeUSD   = 0;
+
+              // Also track dominant price cluster for entry
               const priceClusterMap = new Map();
 
-              let buyTradesCount = 0;
-              let sellTradesCount = 0;
-              let buyVolumeUSD = 0;
-              let sellVolumeUSD = 0;
-
               for (const t of trades5m) {
-                const px = String(t.price);
-                const size = +t.size || 0;
-                const notional = (+t.price || 0) * size;
-                const side = String(t.side).toLowerCase();
-
+                const px      = String(t.price);
+                const size    = +t.size    || 0;
+                const notional= (+t.price  || 0) * size;
+                const side    = String(t.side).toLowerCase();
                 priceClusterMap.set(px, (priceClusterMap.get(px) || 0) + 1);
-
-                if (side === "buy") {
-                  buyTradesCount++;
-                  buyVolumeUSD += notional;
-                } else {
-                  sellTradesCount++;
-                  sellVolumeUSD += notional;
-                }
+                if (side === "buy") { buyTradesCount++; buyVolumeUSD += notional; }
+                else                { sellTradesCount++; sellVolumeUSD += notional; }
               }
 
-              // Highest Same-Price Trade Cluster
-              let dominantPrice = null;
-              let maxSamePriceCount = 0;
-              for (const [px, count] of priceClusterMap.entries()) {
-                if (count > maxSamePriceCount) {
-                  maxSamePriceCount = count;
-                  dominantPrice = +px;
-                }
-              }
-
-              const clusterRatio = maxSamePriceCount / totalTrades;
-              const proximityPct = (clusterRatio / TARGET_ABSORPTION_RATIO) * 100;
-
-              // Buyer Incline Calculation
+              const totalTrades    = trades5m.length;
               const totalVolumeUSD = buyVolumeUSD + sellVolumeUSD;
-              const buyCountRatio = totalTrades > 0 ? (buyTradesCount / totalTrades) : 0.5;
-              const buyVolRatio = totalVolumeUSD > 0 ? (buyVolumeUSD / totalVolumeUSD) : 0.5;
+              const buyCountRatio  = buyTradesCount / totalTrades;
+              const buyVolRatio    = totalVolumeUSD > 0 ? buyVolumeUSD / totalVolumeUSD : 0.5;
 
+              // Weighted buy incline (volume-heavy blend)
               const overallBuyIncline = (buyVolRatio * 0.6) + (buyCountRatio * 0.4);
-              const buyInclinePct = +(overallBuyIncline * 100).toFixed(1);
+              const buyInclinePct     = +(overallBuyIncline * 100).toFixed(2);
 
-              let buyerMultiplier = 1.0;
-              let buyerBonus = 0;
+              // Must be at least above 50% — still buying more than selling
+              if (buyInclinePct < 50.0) return null;
 
-              if (overallBuyIncline > 0.50) {
-                const excessBuy = (overallBuyIncline - 0.50);
-                buyerMultiplier = 1.0 + (excessBuy * 2.0);
-                buyerBonus = excessBuy * 50;
-              } else {
-                buyerMultiplier = 0.85;
+              // Dominant price cluster (for entry price)
+              let dominantPrice    = 0;
+              let maxSameCount     = 0;
+              for (const [px, count] of priceClusterMap.entries()) {
+                if (count > maxSameCount) { maxSameCount = count; dominantPrice = +px; }
               }
-
-              const combinedScore = (proximityPct * buyerMultiplier) + buyerBonus + (range2h * 0.01);
+              const clusterRatio = maxSameCount / totalTrades;
 
               return {
-                symbol,
-                side: "long", // ALWAYS LONG
-                dominantPrice,
-                clusterRatio,
-                proximityPct,
-                totalTrades5m: totalTrades,
-                buyTradesCount,
-                sellTradesCount,
+                stabilityPct,
                 buyInclinePct,
-                buyerMultiplier,
-                range2h,
-                score: combinedScore
+                buyCountRatio,
+                buyVolRatio,
+                totalTrades5m: totalTrades,
+                trades2mCount: trades2m.length,
+                dominantPrice,
+                clusterRatio
               };
-            } catch {
-              return null;
-            }
+            } catch { return null; }
           }
 
-          // ---------- Main Execution ----------
+          // ─── Step 4: Score Each Coin ──────────────────────────────────────────
+          //
+          //  Score = dropScore (40) + stabilityScore (30) + tiltScore (30)
+          //
+          //  dropScore:      scales with drop size, capped at 3% → full 40 pts
+          //  stabilityScore: tighter the range the better (< 0.25% → full 30 pts)
+          //  tiltScore:      bell curve peaking at BUY_TILT_CENTER (default 54%)
+          //                  > 65% buy incline → score falls off → penalised
+          //
+          function computeScore(dropPct, stabilityPct, buyInclinePct) {
+            // Phase 1 — Drop: 0.6% → ~8 pts, 3%+ → 40 pts
+            const dropScore = clamp((dropPct - MIN_DROP_PCT) / (3.0 - MIN_DROP_PCT), 0, 1) * 40;
+
+            // Phase 2 — Stability: 0% range → 30 pts, 0.25% → 0 pts
+            const stabilityScore = clamp(1 - (stabilityPct / MAX_STAB_PCT), 0, 1) * 30;
+
+            // Phase 3 — Tilt bell curve
+            // Peaks at TILT_CENTER (54%), falls steeply outside ±TILT_WIDTH (6%)
+            // 54% → 30 pts | 60% → ~24 pts | 65% → ~11 pts | 70% → ~3 pts
+            const tiltScore = bellCurve(buyInclinePct, TILT_CENTER, TILT_WIDTH) * 30;
+
+            return { dropScore, stabilityScore, tiltScore,
+                     total: dropScore + stabilityScore + tiltScore };
+          }
+
+          // ─── Main ─────────────────────────────────────────────────────────────
           try {
-            const cooldowns = await loadGistCooldowns();
-            const now = Date.now();
+            const cooldowns     = await loadCooldowns();
+            const now           = Date.now();
+            const sharedUniverse= await fetchSharedUniverse();
 
-            const sharedUniverse = await fetchSharedUniverse();
-            const top20Coins = await filterTop20By2hVolatility(sharedUniverse);
+            // Take top 80 by volume, apply cooldown filter
+            const candidates = sharedUniverse
+              .slice(0, 80)
+              .filter(c => (now - (cooldowns[c.symbol] || 0)) >= COOLDOWN_MS);
 
-            const eligible = top20Coins.filter(c => {
-              const last = cooldowns[c.symbol] || 0;
-              return (now - last) >= COOLDOWN_MS;
-            });
+            log(`🔍 Analysing ${candidates.length} candidates for Drop→Stable→Tilt pattern...`);
 
-            log(`🔍 Checking TOP ${eligible.length} candidate coins for 5M buyer incline & price proximity...`);
-
-            const analyzed = [];
-            for (const c of eligible) {
-              const res = await inspect5mTradeFlow(c.symbol, c.range2h);
-              if (res && res.dominantPrice > 0) {
-                analyzed.push(res);
-              }
-              await sleep(120);
+            // ── Pass 1: Klines — drop detection (batch 10, 150ms sleep) ──────
+            log("📉 Pass 1: Checking prior drop via 1-min klines...");
+            const dropPassed = [];
+            const BATCH_K = 10;
+            for (let i = 0; i < candidates.length; i += BATCH_K) {
+              const slice = candidates.slice(i, i + BATCH_K);
+              const results = await Promise.all(
+                slice.map(async c => {
+                  const drop = await analyzeDropPhase(c.symbol, c.lastPrice);
+                  return drop ? { ...c, ...drop } : null;
+                })
+              );
+              for (const r of results) if (r) dropPassed.push(r);
+              await sleep(150);
             }
+            log(`✅ Pass 1 complete: ${dropPassed.length} coins had a valid prior drop (${MIN_DROP_PCT}%–${MAX_DROP_PCT}%)`);
 
-            // Rank by combined score
-            analyzed.sort((a, b) => b.score - a.score);
-
-            log(`🏆 Evaluated Top Candidates (Ranked by Proximity + Buyer Incline):`);
-            analyzed.slice(0, 10).forEach((c, idx) => {
-              const inclineTag = c.buyInclinePct >= 50.0 
-                ? `🔥 BUY INCLINE: ${c.buyInclinePct}% (x${c.buyerMultiplier.toFixed(2)})` 
-                : `❄️ Sell Heavy: ${c.buyInclinePct}%`;
-              log(`   ${idx + 1}. ${c.symbol} | LONG | ClusterRatio: ${(c.clusterRatio * 100).toFixed(1)}% | Proximity: ${c.proximityPct.toFixed(1)}% | ${inclineTag} | 2hRange: ${c.range2h.toFixed(2)}% | Score: ${c.score.toFixed(2)}`);
-            });
-
-            // STRICT FILTER: ONLY SCORE >= 50 ELIGIBLE
-            const qualifiedAbove50 = analyzed.filter(c => c.score >= MIN_SCORE_THRESHOLD);
-
-            if (qualifiedAbove50.length === 0) {
-              const bestScore = analyzed[0]?.score ? analyzed[0].score.toFixed(2) : "0";
-              log(`🛑 [THRESHOLD NOT MET] Best score was ${bestScore}, which is below ${MIN_SCORE_THRESHOLD}.`);
-              log(`🚫 SENDING NOTHING TO WORKER.`);
-
-              // Immediately trigger another run_X
+            if (dropPassed.length === 0) {
+              log("🛑 No coins passed drop filter. Re-triggering...");
               await triggerImmediateRunX();
               process.exit(0);
             }
 
-            log(`🎯 ${qualifiedAbove50.length} candidates met threshold (Score >= ${MIN_SCORE_THRESHOLD}). Proceeding to push...`);
+            // ── Pass 2: Recent trades — stability + tilt (batch 8, 150ms) ──
+            log("📊 Pass 2: Checking 2-min stability & 5-min buyer tilt...");
+            const analyzed = [];
+            const BATCH_T = 8;
+            for (let i = 0; i < dropPassed.length; i += BATCH_T) {
+              const slice = dropPassed.slice(i, i + BATCH_T);
+              const results = await Promise.all(
+                slice.map(async c => {
+                  const tf = await analyzeTradeFlow(c.symbol);
+                  if (!tf || tf.dominantPrice <= 0) return null;
+                  const { total, dropScore, stabilityScore, tiltScore } =
+                    computeScore(c.dropPct, tf.stabilityPct, tf.buyInclinePct);
+                  return { ...c, ...tf, score: total, dropScore, stabilityScore, tiltScore };
+                })
+              );
+              for (const r of results) if (r) analyzed.push(r);
+              await sleep(150);
+            }
 
-            const selected = qualifiedAbove50.slice(0, TOP_N);
+            // ── Rank by total score ──────────────────────────────────────────
+            analyzed.sort((a, b) => b.score - a.score);
+
+            log(`\n🏆 Scored candidates (ranked):`);
+            analyzed.slice(0, 10).forEach((c, i) => {
+              const tiltTag = c.buyInclinePct >= 50 && c.buyInclinePct <= 58
+                ? `🎯 TILT ${c.buyInclinePct}%`
+                : c.buyInclinePct > 65
+                  ? `⚠️ LATE ${c.buyInclinePct}%`
+                  : `✅ ${c.buyInclinePct}%`;
+              log(
+                `  ${i+1}. ${c.symbol}` +
+                ` | Drop: ${c.dropPct.toFixed(2)}%` +
+                ` | Stab: ${c.stabilityPct.toFixed(3)}%` +
+                ` | ${tiltTag}` +
+                ` | Score: ${c.score.toFixed(1)}` +
+                ` (D:${c.dropScore.toFixed(1)} S:${c.stabilityScore.toFixed(1)} T:${c.tiltScore.toFixed(1)})`
+              );
+            });
+
+            // ── Score gate ───────────────────────────────────────────────────
+            const qualified = analyzed.filter(c => c.score >= MIN_SCORE);
+            if (qualified.length === 0) {
+              const best = analyzed[0]?.score?.toFixed(2) ?? "0";
+              log(`🛑 [THRESHOLD NOT MET] Best score: ${best} < ${MIN_SCORE}. Sending nothing.`);
+              await triggerImmediateRunX();
+              process.exit(0);
+            }
+
+            log(`\n🎯 ${qualified.length} coin(s) passed threshold (Score >= ${MIN_SCORE}). Pushing top ${TOP_N}...`);
+            const selected = qualified.slice(0, TOP_N);
+
+            // ── Build ideas ──────────────────────────────────────────────────
             const ideas = [];
-
             for (let i = 0; i < selected.length; i++) {
               const r = selected[i];
+
+              // TP/SL based on drop size — bigger drop = wider TP
+              const tpBps = Math.max(100, Math.round(r.dropPct * 35));
+              const slBps = Math.max(60,  Math.round(r.dropPct * 20));
               const entryMid = r.dominantPrice;
+              const tpAbs    = entryMid * (1 + tpBps / 10000);
+              const slAbs    = entryMid * (1 - slBps / 10000);
 
-              const tpBps = Math.max(120, Math.round(r.range2h * 40));
-              const slBps = Math.max(80, Math.round(r.range2h * 25));
-              const tpF = tpBps / 10000;
-              const slF = slBps / 10000;
-
-              const tpAbs = entryMid * (1 + tpF);
-              const slAbs = entryMid * (1 - slF);
-
-              const confidence = Math.min(100, Math.round(r.proximityPct * (r.buyerMultiplier >= 1.0 ? 1.15 : 1.0)));
+              // Confidence driven by tilt score (bell curve component)
+              const confidence = Math.min(100, Math.round(
+                (r.tiltScore / 30) * 60 +   // tilt contribution: max 60
+                (r.stabilityScore / 30) * 25 + // stability: max 25
+                (r.dropScore / 40) * 15         // drop: max 15
+              ));
 
               ideas.push({
-                idea_id: uuidv4(),
+                idea_id:         uuidv4(),
                 client_order_id: `long_${r.symbol.toLowerCase()}_${Date.now().toString().slice(-6)}`,
-                symbol: r.symbol.replace("USDT", ""),
-                symbol_full: r.symbol,
-                quote: "USDT",
-                side: "long", // FORCED LONG
-                rank: i + 1,
-                entry_policy: "smart_swing_limit",
-                entry_type: "limit",
-                activation: "on_fill",
-                entry_mid: entryMid,
-                entry_limit: entryMid,
-                tp_abs: tpAbs,
-                sl_abs: slAbs,
-                tp_bps: tpBps,
-                sl_bps: slBps,
-                rrr: +(tpBps / slBps).toFixed(2),
-                exp_lcb_bps: 45,
-                ev_bps: 50,
-                cost_bps: 10,
-                p_win: +(r.clusterRatio).toFixed(3),
-                p_lcb: +(r.clusterRatio).toFixed(3),
-                p_raw: +(r.clusterRatio).toFixed(3),
-                calib_key: `side:long|strategy:5m_buyer_incline`,
-                regime: "buyer_incline",
-                ttl_sec: 1800,
-                size_bps: 50,
-                confidence: confidence,
-                reasons: [
-                  { factor: "Proximity_75pct", value: `${r.proximityPct.toFixed(1)}%`, contribution: 50 },
-                  { factor: "Buyer_Incline_5m", value: `${r.buyInclinePct}%`, contribution: 35 },
-                  { factor: "Score_Verified", value: `${r.score.toFixed(1)} >= 50`, contribution: 15 }
-                ],
+                symbol:          r.symbol.replace("USDT", ""),
+                symbol_full:     r.symbol,
+                quote:           "USDT",
+                side:            "long",
+                rank:            i + 1,
+                entry_policy:    "reversal_accumulation",
+                entry_type:      "limit",
+                activation:      "on_fill",
+                entry_mid:       entryMid,
+                entry_limit:     entryMid,
+                tp_abs:          tpAbs,
+                sl_abs:          slAbs,
+                tp_bps:          tpBps,
+                sl_bps:          slBps,
+                rrr:             +(tpBps / slBps).toFixed(2),
+                ttl_sec:         1800,
+                size_bps:        50,
+                confidence:      confidence,
+                pattern: {
+                  phase1_drop_pct:       +r.dropPct.toFixed(3),
+                  phase1_past_high:      r.pastHigh,
+                  phase2_stability_pct:  +r.stabilityPct.toFixed(4),
+                  phase2_trades_2m:      r.trades2mCount,
+                  phase3_buy_incline:    r.buyInclinePct,
+                  phase3_tilt_score:     +r.tiltScore.toFixed(2),
+                  cluster_ratio:         +r.clusterRatio.toFixed(4),
+                  dominant_price:        r.dominantPrice,
+                  total_trades_5m:       r.totalTrades5m
+                },
+                score_breakdown: {
+                  drop_score:      +r.dropScore.toFixed(2),
+                  stability_score: +r.stabilityScore.toFixed(2),
+                  tilt_score:      +r.tiltScore.toFixed(2),
+                  total:           +r.score.toFixed(2)
+                },
+                calib_key: "side:long|strategy:reversal_accum_drop_stable_tilt",
+                regime:    "reversal_accumulation",
+                p_win:     +r.clusterRatio.toFixed(4),
                 reasons_text: [
-                  `5m Incline: ${(r.clusterRatio * 100).toFixed(1)}% same-price trades at ${r.dominantPrice} with ${r.buyInclinePct}% buyer incline (Score: ${r.score.toFixed(1)}) -> LONG`
+                  `Phase1: Dropped ${r.dropPct.toFixed(2)}% from ${r.pastHigh} in last ${DROP_LB_MIN}-${DROP_LB_MAX}min`,
+                  `Phase2: Price stable — 2min range = ${r.stabilityPct.toFixed(3)}% (threshold: <${MAX_STAB_PCT}%)`,
+                  `Phase3: Buyer tilt at ${r.buyInclinePct}% (sweet spot 50-58%) — bell score ${r.tiltScore.toFixed(1)}/30`
                 ]
               });
 
               cooldowns[r.symbol] = now;
             }
 
-            await saveGistCooldowns(cooldowns);
+            await saveCooldowns(cooldowns);
 
+            // ── Payload ───────────────────────────────────────────────────────
             const payload = {
-              ts: new Date().toISOString(),
-              mode: "normal",
+              ts:     new Date().toISOString(),
+              mode:   "normal",
               source: "external_pusher",
               meta: {
-                origin: "github_actions",
-                strategy: "top20-5m-buyer-incline-long-only-threshold-50",
-                exchange: "bybit_linear",
-                shared_with: "binance_futures",
+                origin:           "github_actions",
+                strategy:         "reversal-accumulation-drop-stable-tilt",
+                exchange:         "bybit_linear",
+                shared_with:      "binance_futures",
                 direction_policy: "strictly_long",
-                min_score_threshold: MIN_SCORE_THRESHOLD,
-                min_2h_range_pct: MIN_2H_RANGE_PCT,
-                target_absorption_pct: TARGET_ABSORPTION_PCT,
-                ideas_count: ideas.length
+                min_score:        MIN_SCORE,
+                min_drop_pct:     MIN_DROP_PCT,
+                max_stability_pct:MAX_STAB_PCT,
+                tilt_center:      TILT_CENTER,
+                tilt_width:       TILT_WIDTH,
+                ideas_count:      ideas.length
               },
-              top_n: ideas.length,
-              ideas: ideas
+              top_n:  ideas.length,
+              ideas
             };
 
-            log(`📤 Pushing ${ideas.length} high-conviction LONG ideas (Score >= 50) to Worker: ${PUSH_URL}`);
-
+            log(`\n📤 Pushing ${ideas.length} reversal idea(s) to ${PUSH_URL}`);
             const resp = await fetchWithTimeout(PUSH_URL, {
               method: "POST",
               headers: {
-                "Content-Type": "application/json",
+                "Content-Type":  "application/json",
                 "Authorization": `Bearer ${PUSH_TOKEN}`
               },
               body: JSON.stringify(payload)
@@ -509,48 +585,43 @@ jobs:
 
             let txt = "";
             try { txt = await resp.text(); } catch {}
-            log("✅ Push Response:", resp?.status || "ERR", txt.slice(0, 300));
+            log("✅ Push response:", resp?.status ?? "ERR", txt.slice(0, 300));
 
             if (PUSH_URL_V2 && ideas.length > 0) {
               await fetchWithTimeout(PUSH_URL_V2, {
                 method: "POST",
-                headers: { "Content-Type": "application/json", "Authorization": `Bearer ${PUSH_TOKEN}` },
+                headers: {
+                  "Content-Type":  "application/json",
+                  "Authorization": `Bearer ${PUSH_TOKEN}`
+                },
                 body: JSON.stringify(payload)
-              }, 12000);
+              }, 12000).catch(() => {});
             }
+
+            // Trigger next run after successful push too
+            await triggerImmediateRunX();
 
           } catch (e) {
             log("❌ Execution Error:", e?.message || e);
-            // On unexpected failure, re-dispatch so cycle doesn't stall
             await triggerImmediateRunX();
           }
           })();
           NODE
           EXIT_CODE=$?
-          # Shell-level fallback (in case node crashed before posting)
           set -e
           if [[ $EXIT_CODE -ne 0 ]]; then
-            echo "[gha] pusher exited with code $EXIT_CODE — sending minimal payload so tail shows a [push] line"
+            echo "[gha] Node exited $EXIT_CODE — sending fallback empty payload"
             raw_push_url="$(printf '%s' "${WORKER_PUSH_URL}" | tr -d '\r\n')"
             health_url="$(printf '%s' "${raw_push_url}" | sed -E 's#/signals/push(\?.*)?$#/health#')"
-            echo "[gha] fallback health GET ${health_url}"
-            http_code_h=$(curl -g -sS -o /dev/null -w "%{http_code}" \
-              -H "Authorization: Bearer ${PUSH_TOKEN}" \
-              --max-time 8 \
-              "${health_url}" || true)
-            echo "[gha] fallback health status ${http_code_h}"
+            curl -g -sS -o /dev/null -w "[gha] health: %{http_code}\n" \
+              -H "Authorization: Bearer ${PUSH_TOKEN}" --max-time 8 "${health_url}" || true
             now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-            payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error","exchange":"bybit_linear"},"top_n":0,"ideas":[]}'
-            echo "[gha] pushing 0 ideas to ${raw_push_url}"
-            mkdir -p /tmp
-            : > /tmp/push_resp.txt
+            payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error"},"top_n":0,"ideas":[]}'
+            mkdir -p /tmp && : > /tmp/push_resp.txt
             http_code=$(curl -g -sS -o /tmp/push_resp.txt -w "%{http_code}" -X POST \
               -H "Content-Type: application/json" \
               -H "Authorization: Bearer ${PUSH_TOKEN}" \
-              --data-raw "${payload}" \
-              --max-time 12 \
-              "${raw_push_url}" || true)
-            body="$(head -c 400 /tmp/push_resp.txt || true)"
-            echo "[gha] push status ${http_code} ${body}"
+              --data-raw "${payload}" --max-time 12 "${raw_push_url}" || true)
+            echo "[gha] fallback push: ${http_code} $(head -c 200 /tmp/push_resp.txt || true)"
             exit 0
           fi
