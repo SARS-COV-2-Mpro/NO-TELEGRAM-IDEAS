@@ -166,7 +166,7 @@ jobs:
           }
           async function binanceSet() {   // reliability input only, never a gate
             try {
-              const r = await fetchT('https://fapi.binance.com/fapi/v1/exchangeInfo', {}, 9000);
+              const r = await fetchT('lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet', {}, 9000);
               if (!r.ok) return null;
               const j = await r.json();
               const set = new Set((j.symbols || [])
