@@ -46,7 +46,7 @@ jobs:
       VALIDATION_WAIT_SEC: ${{ vars.VALIDATION_WAIT_SEC }}
       # New Confidence Model Knobs
       DIRECTION: ${{ vars.DIRECTION }}
-      HEDGE: ${{ vars.HEDGE }}
+      HEDGE: "off"
       MR_SLOPE_MAX_ATR50: ${{ vars.MR_SLOPE_MAX_ATR50 }}
       MR_BREAKOUT_DC_N: ${{ vars.MR_BREAKOUT_DC_N }}
       MR_BREAKOUT_RET15_ATR: ${{ vars.MR_BREAKOUT_RET15_ATR }}
@@ -209,8 +209,8 @@ jobs:
           // ---------- HTTP + Concurrency ----------
           async function fetchWithTimeout(url,opts={},ms=12000){ const ac=new AbortController(); const t=setTimeout(()=>ac.abort(),ms); try{ return await fetch(url,{...opts,signal:ac.signal,headers:{"User-Agent":UA,...(opts?.headers||{})}});} finally{ clearTimeout(t);} }
           async function getJSON(url,ms=12000,tries=2){ for(let a=0;a<tries;a++){ try{ const r=await fetchWithTimeout(url,{},ms); if(r?.ok){ return await r.json(); } }catch{} await sleep(jitter(220)); } return null; }
-          const cache={ k:new Map(), depth:new Map(), bt:new Map(), conv:new Map(), bybit:new Map() };
-          const TTL={ k: 60_000, depth: 8_000, bt: 5_000, conv: 60_000, bybit: 30_000 };
+          const cache={ k:new Map(), depth:new Map(), bt:new Map(), conv:new Map(), bybit:new Map(), trades:new Map() };
+          const TTL={ k: 60_000, depth: 8_000, bt: 5_000, conv: 60_000, bybit: 30_000, trades: 10_000 };
           const getCached=(map,key,ttl)=>{ const e=map.get(key); return e && (Date.now()-e.ts<ttl)? e.v : null; };
           const setCached=(map,key,v)=>map.set(key,{ v, ts: Date.now() });
           // ---------- Config / ENV ----------
@@ -233,7 +233,7 @@ jobs:
           
           const MIN_TF_ALIGN=(Number(process.env.MIN_TF_ALIGN||"0.60"));
           let TF_WEIGHTS={}; try{ TF_WEIGHTS=JSON.parse(process.env.TF_WEIGHTS||"{}"); }catch{ TF_WEIGHTS={}; }
-          const STRATEGY_NAME=(process.env.STRATEGY_NAME||"bybit-hedge-ultimate");
+          const STRATEGY_NAME=(process.env.STRATEGY_NAME||"bybit-trend-ultimate");
           const SCHEMA_VERSION=(process.env.SCHEMA_VERSION||"1");
           const GIT_SHA=(process.env.GIT_SHA||"unknown");
           
@@ -271,7 +271,7 @@ jobs:
           const todOK=(S_H==null||E_H==null)?true:(S_H<=E_H?(nowH>=S_H&&nowH<=E_H):(nowH>=S_H||nowH<=E_H));
           const STABLES=new Set(["USDT","USDC","USD","USDE","USDD","BUSD","FDUSD","TUSD","DRKUSD","DAI","USDP","PAX","USTC"]);
           const DIRECTION=(process.env.DIRECTION||"both").trim().toLowerCase();
-          const HEDGE=(process.env.HEDGE||"off").trim().toLowerCase()==="on";
+          const HEDGE=false; // Disabled per instruction: pure single direction based on 15m trade trend
           const MR_ADX_MAX_DEFAULT=20, MR_BREAKOUT_DC_N=Number(process.env.MR_BREAKOUT_DC_N||"120");
           const MR_BREAKOUT_RET15_ATR=Number(process.env.MR_BREAKOUT_RET15_ATR||"1.5"), MR_LOCKOUT_SEC=Number(process.env.MR_LOCKOUT_SEC||"1800");
           const MAX_COST_BPS_HARD=Number(process.env.MAX_COST_BPS_HARD||"15");
@@ -499,10 +499,83 @@ jobs:
               return null;
             }
           }
+
+          async function fetchRecentTrades15m(symbol) {
+            const cacheKey = `bybit_trades_15m_${symbol}`;
+            const cached = getCached(cache.trades, cacheKey, 10_000);
+            if (cached) return cached;
+            try {
+              const url = `${BYBIT_API}/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`;
+              log(`📡 Fetching recent public trades for ${symbol}...`);
+              const data = await getJSON(url, 10000, 2);
+              if (!await checkBybitResponse(data, "fetchRecentTrades15m")) return null;
+              const list = data?.result?.list || [];
+              const cutoff = Date.now() - 15 * 60 * 1000;
+              const trades15m = list.filter(t => Number(t.time || t.T || 0) >= cutoff);
+              setCached(cache.trades, cacheKey, trades15m);
+              return trades15m;
+            } catch (e) {
+              log(`❌ Error fetching recent trades for ${symbol}:`, e?.message || e);
+              return null;
+            }
+          }
+
+          async function resolve15MinTradeTrend(symbol, currentPrice, mtfData) {
+            log(`🔍 [15M-TRADE-FLOW] Inspecting last 15 min trades for ${symbol}...`);
+            let trend = null;
+            let stats = { buyVol: 0, sellVol: 0, netTaker: 0, count: 0, vwap: 0, buyCount: 0, sellCount: 0 };
+            const trades = await fetchRecentTrades15m(symbol);
+            if (trades && trades.length > 5) {
+              let totalNotional = 0;
+              let sumPxQty = 0;
+              for (const t of trades) {
+                const p = parseFloat(t.price || 0);
+                const q = parseFloat(t.size || t.qty || 0);
+                const notional = p * q;
+                const isBuy = (t.side || "").toLowerCase() === "buy";
+                if (isBuy) {
+                  stats.buyVol += notional;
+                  stats.buyCount++;
+                } else {
+                  stats.sellVol += notional;
+                  stats.sellCount++;
+                }
+                sumPxQty += p * q;
+                totalNotional += notional;
+                stats.count++;
+              }
+              stats.vwap = totalNotional > 0 ? sumPxQty / totalNotional : currentPrice;
+              stats.netTaker = stats.buyVol - stats.sellVol;
+              
+              if (stats.buyVol > stats.sellVol) {
+                trend = "long";
+              } else if (stats.sellVol > stats.buyVol) {
+                trend = "short";
+              }
+              log(`   📊 ${symbol} 15m Trades: ${stats.count} fills (Buys: ${stats.buyCount}, Sells: ${stats.sellCount}) | BuyVol=$${(stats.buyVol/1e3).toFixed(1)}k SellVol=$${(stats.sellVol/1e3).toFixed(1)}k NetTaker=$${(stats.netTaker/1e3).toFixed(1)}k → 15m Trend: ${trend?.toUpperCase() || 'NEUTRAL'}`);
+            }
+            
+            // Fallback to recent 15m / 5m candle return if trade volume is perfectly balanced or API returned sparse trades
+            if (!trend && mtfData) {
+              const k15 = mtfData.k15m?.slice(-1)[0];
+              const k5 = mtfData.k5m?.slice(-3) || [];
+              let priceChange15m = 0;
+              if (k15) {
+                const o = parseFloat(k15[1]), c = parseFloat(k15[4]);
+                priceChange15m = (c - o) / (o || 1);
+              } else if (k5.length > 0) {
+                const o = parseFloat(k5[0][1]), c = parseFloat(k5[k5.length - 1][4]);
+                priceChange15m = (c - o) / (o || 1);
+              }
+              trend = priceChange15m >= 0 ? "long" : "short";
+              log(`   ⚠️ [FALLBACK] Sparse trades, resolved from 15m candle return (${(priceChange15m*100).toFixed(2)}%) → Trend: ${trend.toUpperCase()}`);
+            }
+            
+            return { trend: trend || "long", stats };
+          }
           
           async function fetchMultiTimeframeData(symbol, hasBinance = false) {
             log(`🔍 [PHASE 1] Fetching MTF data for ${symbol} (bybit + ${hasBinance ? 'binance-testnet' : 'bybit-only'})...`);
-
             // Always fetch from Bybit
             const [k4h, k1h, k15m, k5m] = await Promise.all([
               fetchBybitKlines(symbol, '240', 10),
@@ -510,19 +583,16 @@ jobs:
               fetchBybitKlines(symbol, '15',  160),
               fetchBybitKlines(symbol, '5',   480)
             ]);
-
             if (!k4h || !k1h || !k15m || !k5m) {
               log(`   ❌ Incomplete Bybit data for ${symbol}`);
               return null;
             }
             log(`   ✅ Bybit: 4h(${k4h.length}) 1h(${k1h.length}) 15m(${k15m.length}) 5m(${k5m.length})`);
-
             // Optionally fetch from Binance testnet and use as confirmation layer
             let bnMtf = null;
             if (hasBinance) {
               bnMtf = await fetchMultiTimeframeDataBinance(symbol);
             }
-
             return { k4h, k1h, k15m, k5m, bnMtf };
           }
           
@@ -723,28 +793,22 @@ jobs:
           // =====================================================================
           // BINANCE TESTNET — Fetch & Symbol Intersection
           // =====================================================================
-
           async function fetchBinanceTestnetTickers() {
             const cacheKey = "binance_testnet_tickers";
             const cached = getCached(cache.bybit, cacheKey, 60_000); // 60s TTL
             if (cached) return cached;
-
-            // Binance testnet /fapi/v1/ticker/24hr returns array of futures tickers
             const url = `${BINANCE_TESTNET_BASE}/fapi/v1/ticker/24hr`;
             try {
               log(`📡 Fetching Binance testnet tickers from: ${url}`);
               const data = await getJSON(url, 20000, 2);
-
               if (!Array.isArray(data)) {
                 log(`[fetchBinanceTestnetTickers] Unexpected response:`, JSON.stringify(data)?.slice(0, 120));
                 return [];
               }
-
-              // Normalize to same shape we use for Bybit tickers
               const normalized = data
                 .filter(t => t.symbol && t.symbol.endsWith("USDT"))
                 .map(t => ({
-                  symbol:        t.symbol,                        // e.g. BTCUSDT
+                  symbol:        t.symbol,
                   lastPrice:     t.lastPrice || t.closePrice || "0",
                   price24hPcnt:  t.priceChangePercent
                                    ? String(parseFloat(t.priceChangePercent) / 100)
@@ -752,10 +816,9 @@ jobs:
                   turnover24h:   t.quoteVolume || t.volume || "0",
                   bid1Price:     t.bidPrice  || "0",
                   ask1Price:     t.askPrice  || "0",
-                  fundingRate:   "0",                             // testnet may not expose this
+                  fundingRate:   "0",
                   source:        "binance_testnet"
                 }));
-
               setCached(cache.bybit, cacheKey, normalized);
               log(`✅ Binance testnet: ${normalized.length} USDT-margined symbols found`);
               return normalized;
@@ -764,37 +827,28 @@ jobs:
               return [];
             }
           }
-
           async function fetchBinanceTestnetKlines(symbol, interval, limit) {
-            // Binance interval mapping from Bybit intervals
             const intervalMap = { "1": "1m", "3": "3m", "5": "5m", "15": "15m",
                                   "30": "30m", "60": "1h", "120": "2h", "240": "4h",
                                   "360": "6h", "720": "12h", "D": "1d" };
             const bnInterval = intervalMap[String(interval)] || interval;
-
             const cacheKey = `bn_testnet_klines_${symbol}_${bnInterval}_${limit}`;
             const cached = getCached(cache.bybit, cacheKey, 30000);
             if (cached) return cached;
-
             try {
               const url = `${BINANCE_TESTNET_BASE}/fapi/v1/klines?symbol=${symbol}&interval=${bnInterval}&limit=${limit}`;
               log(`📊 [BN-testnet] Fetching ${limit}x ${bnInterval} candles for ${symbol}`);
               const data = await getJSON(url, 12000, 2);
-
               if (!Array.isArray(data) || data.length === 0) return null;
-
-              // Binance kline format: [openTime, open, high, low, close, volume, closeTime, quoteAssetVolume, ...]
-              // Convert to Bybit format:  [timestamp, open, high, low, close, volume, turnover]
               const candles = data.map(k => [
-                String(k[0]),  // openTime ms
-                String(k[1]),  // open
-                String(k[2]),  // high
-                String(k[3]),  // low
-                String(k[4]),  // close
-                String(k[5]),  // base volume
-                String(k[7])   // quote volume (turnover)
+                String(k[0]),
+                String(k[1]),
+                String(k[2]),
+                String(k[3]),
+                String(k[4]),
+                String(k[5]),
+                String(k[7])
               ]);
-              // Binance returns oldest-first (same as we need after Bybit's .reverse())
               setCached(cache.bybit, cacheKey, candles);
               return candles;
             } catch (e) {
@@ -802,41 +856,27 @@ jobs:
               return null;
             }
           }
-
           async function fetchMultiTimeframeDataBinance(symbol) {
             log(`🔍 [BN-testnet PHASE 1] Fetching MTF data for ${symbol}...`);
-
             const [k4h, k1h, k15m, k5m] = await Promise.all([
               fetchBinanceTestnetKlines(symbol, "240", 10),
               fetchBinanceTestnetKlines(symbol, "60",  40),
               fetchBinanceTestnetKlines(symbol, "15",  160),
               fetchBinanceTestnetKlines(symbol, "5",   480)
             ]);
-
             if (!k4h || !k1h || !k15m || !k5m) {
               log(`   ❌ Incomplete BN-testnet data for ${symbol}`);
               return null;
             }
-
             log(`   ✅ [BN-testnet] 4h(${k4h.length}) 1h(${k1h.length}) 15m(${k15m.length}) 5m(${k5m.length})`);
             return { k4h, k1h, k15m, k5m };
           }
-
-          /**
-           * Returns the intersection of Bybit and Binance testnet symbols.
-           * Also merges ticker data so downstream code gets both prices.
-           */
           async function getSharedSymbols(bybitTickers, binanceTickers) {
             const bnSymbolSet = new Set(binanceTickers.map(t => t.symbol));
             const bybitSymbolSet = new Set(bybitTickers.map(t => t.symbol));
-
             const shared = bybitTickers.filter(t => bnSymbolSet.has(t.symbol));
             log(`🔀 Symbol intersection: Bybit(${bybitSymbolSet.size}) ∩ Binance-testnet(${bnSymbolSet.size}) = ${shared.length} shared`);
-
-            // Build a lookup for Binance tickers by symbol
             const bnBySymbol = new Map(binanceTickers.map(t => [t.symbol, t]));
-
-            // Enrich each shared Bybit ticker with Binance testnet data
             return shared.map(bt => ({
               ...bt,
               binance_testnet: bnBySymbol.get(bt.symbol) || null
@@ -845,7 +885,6 @@ jobs:
           // =====================================================================
           // END BINANCE TESTNET SECTION
           // =====================================================================
-
           // ---------- Secondary store stub (no-op) ----------
           async function pushAuditSecondary(path, payload){
             try{ return { ok:true, path }; }
@@ -901,11 +940,8 @@ jobs:
           }
           const regFromKey = (k) => k?.includes("regime:trend") ? "trend" : k?.includes("regime:meanrevert") ? "meanrevert" : null;
           
-          
           const TRADE_CSV_KEYS=["ts_close_iso","idea_id","client_order_id","symbol","side","pnl_bps","entry_ts_ms","exit_ts_ms","entry_price","exit_price","qty","commission_bps","commission_quote_usdt","commission_asset_entry","commission_asset_exit","maker_taker_entry","maker_taker_exit","slip_realized_bps","reconciliation","fingerprint_entry","fingerprint_exit","calib_key","p_raw","p_pred","regime","source"];
           
-          
-          // Re-implementing the unchanged stubs for clarity
           function mergeStates(remote, local) { const merged = { ...remote }; merged.run_counter = Math.max(local.run_counter || 0, remote.run_counter || 0); const remoteKeys = Array.isArray(remote.learned_trade_keys) ? remote.learned_trade_keys : []; const localKeys = Array.isArray(local.learned_trade_keys) ? local.learned_trade_keys : []; const localSet = new Set(localKeys); const uniqueRemote = remoteKeys.filter(k => !localSet.has(k)); merged.learned_trade_keys = [...uniqueRemote, ...localKeys].slice(-2000); const rCounts = remote.calib_symbol_counts || {}; const lCounts = local.calib_symbol_counts || {}; const allCountKeys = new Set([...Object.keys(rCounts), ...Object.keys(lCounts)]); const mergedCounts = {}; for (const k of allCountKeys) { mergedCounts[k] = (rCounts[k] || 0) + (lCounts[k] || 0); } merged.calib_symbol_counts = mergedCounts; const dropSet = new Set((local.__drop_pending_cids || []).map(x => String(x).trim()).filter(Boolean)); const id = (p) => String(p?.client_order_id || p?.clientOrderId || p?.idea_id || "").trim(); const remotePending = (remote.pending || []).filter(p => !dropSet.has(id(p))); const remoteIds = new Set(remotePending.map(id)); const newLocalPending = (local.pending || []).filter(p => { const k = id(p); return k && !remoteIds.has(k); }); merged.pending = [...remotePending, ...newLocalPending]; merged.equity = Array.isArray(remote.equity) ? remote.equity : []; merged.sym_stats_real = remote.sym_stats_real || {}; merged.sym_stats = remote.sym_stats || {}; merged.lastReconcileTs = remote.lastReconcileTs || 0; if ('fees' in remote) merged.fees = remote.fees; merged.cooldown = local.cooldown || {}; merged.cooldown_side = local.cooldown_side || {}; merged.mr_lockout = local.mr_lockout || {}; merged.calibCoeffs = {}; const allKeys = new Set([ ...Object.keys(remote.calibCoeffs || {}), ...Object.keys(local.calibCoeffs || {}) ]); for (const key of allKeys) { const r = remote.calibCoeffs?.[key]; const l = local.calibCoeffs?.[key]; if (!r) merged.calibCoeffs[key] = l; else if (!l) merged.calibCoeffs[key] = r; else { const newer = ((r.n||0) >= (l.n||0)) ? r : l; const older = ((r.n||0) >= (l.n||0)) ? l : r; merged.calibCoeffs[key] = { ...newer, recent_errors: [...(newer.recent_errors || []), ...(older.recent_errors || [])].slice(-CALIB_ERROR_WINDOW), recent_predictions: [...(newer.recent_predictions || []), ...(older.recent_predictions || [])].slice(-100) }; } } const keyClosed = (c) => { const cid = c?.trade_details?.client_order_id || c.client_order_id || c.idea_id || ""; const tx  = c?.ts_exit_ms || c?.exit_ts_ms || ""; return `${cid}|${tx}`; }; const localClosedMap = new Map((local.closed||[]).map(c => [keyClosed(c), c])); merged.closed = (remote.closed || []).map(rc => { const lc = localClosedMap.get(keyClosed(rc)); if (!lc) return rc; const learned = Boolean(rc.learned || lc.learned); const learned_at_ts = learned ? (rc.learned_at_ts || lc.learned_at_ts || Date.now()) : undefined; return { ...rc, learned, learned_at_ts }; }); merged.version_ts = Date.now(); log("[gha] mergeStates: remote_pending_after_drops", remotePending.length, "appended_new_local", newLocalPending.length, "merged_pending", merged.pending.length); return merged; }
           async function saveState(persist, state, auditOut, retries=2, blindFallback=true) { if (!persist) { log("WARN: No persist—skipping Gist save."); return; } const gistUrl = `https://api.github.com/gists/${persist.id}`; const mkFiles = (s) => ({ "state.json": { content: JSON.stringify(s) } }); const wipeToEmpty = state && Object.keys(state).length === 1 && state.run_counter === 0; async function patch(files, etag) { const headers = { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": UA }; if (etag) headers["If-Match"] = etag; return await fetchWithTimeout(gistUrl, { method: "PATCH", headers, body: JSON.stringify({ files }) }, 15000); } let toSave = state; let etag = persist.etag || null; for (let attempt = 0; attempt <= retries; attempt++) { log("DEBUG: saveState attempt", attempt, "etag?", !!etag, "pending=", (toSave.pending||[]).length); const r = await patch(mkFiles(toSave), etag); if (r.ok) { const newEtag = r.headers.get("etag"); persist.etag = newEtag || persist.etag; log("SUCCESS: Gist updated! Status=", r.status, "pending now=", (toSave.pending||[]).length); return; } const body = (await r.text().catch(()=> ""))?.slice(0, 300) || ""; log("WARN: saveState failed status=", r.status, "body=", body); if (r.status === 429) { const ra = Number(r.headers.get("retry-after") || 2); log("WARN: Rate limited. Backing off", ra, "s"); await sleep(ra * 1000); continue; } if (r.status === 412) { if (wipeToEmpty) { log("DEBUG: 412 during wipe - skipping merge"); break; } const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "User-Agent": UA } }, 12000); if (!r2.ok) { log("ERROR: Refetch for merge failed status=", r2.status); break; } const remoteEtag = r2.headers.get("etag"); const remoteGist = await r2.json(); const remoteContent = remoteGist.files?.["state.json"]?.content; const remoteState = remoteContent ? JSON.parse(remoteContent) : {}; toSave = mergeStates(remoteState, state); etag = remoteEtag || null; await sleep(250 + Math.floor(Math.random()*250)); continue; } break; } if (blindFallback) { log("WARN: Falling back to blind PATCH (no If-Match)."); if (!wipeToEmpty) { try { const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "User-Agent": UA } }, 12000); if (r2.ok) { const remoteGist = await r2.json(); const remoteContent = remoteGist.files?.["state.json"]?.content; const remoteState = remoteContent ? JSON.parse(remoteContent) : {}; toSave = mergeStates(remoteState, state); log("DEBUG: Pre-blind-patch merge successful."); } else { log("WARN: Pre-blind-patch re-fetch failed status=", r2.status, ". Will save local state."); } } catch (e) { log("ERROR: Exception during pre-blind-patch re-fetch:", e?.message || String(e)); } } else { toSave = { run_counter: 0 }; log("DEBUG: WipeToEmpty=true → skipping pre-merge, forcing {run_counter:0}"); } const r3 = await patch(mkFiles(toSave), null); if (r3.ok) { const newEtag = r3.headers.get("etag"); persist.etag = newEtag || persist.etag; log("SUCCESS: Blind Gist update ok. pending=", (toSave.pending||[]).length); } else { const body = (await r3.text().catch(()=> ""))?.slice(0, 300) || ""; log("ERROR: Blind save failed status=", r3.status, "body=", body); } } }
           function cleanExpiredCooldowns(state) { const now = Date.now(); if (state.cooldown) { for (const [base, ts] of Object.entries(state.cooldown)) { if (now - ts >= COOLDOWN_MS) { delete state.cooldown[base]; } } } if (state.cooldown_side) { for (const [base, obj] of Object.entries(state.cooldown_side)) { if (now - (obj.ts_ms || 0) >= COOLDOWN_MS) { delete state.cooldown_side[base]; } } } if (state.mr_lockout) { for (const [sym, expiry] of Object.entries(state.mr_lockout)) { if (now >= expiry) { delete state.mr_lockout[sym]; } } } log(`🧹 Cleaned cooldowns: ${Object.keys(state.cooldown || {}).length} base, ${Object.keys(state.cooldown_side || {}).length} side, ${Object.keys(state.mr_lockout || {}).length} mr_lockout`); }
@@ -958,7 +994,7 @@ jobs:
             
             const calibHealth = validateCalibration(state);
             if(!todOK) reason="tod_gate";
-            log("HEDGE mode:", HEDGE ? "ON (will double ideas: long+short per symbol, full size each)" : "OFF (normal, one-directional)");
+            log("15M TRADE TREND MODE: ON (Strictly single-direction based on 15m order flow; Hedge disabled)");
             // ========== DYNAMIC UNIVERSE: BYBIT ∩ BINANCE TESTNET ==========
             log("📡 [STEP 1/3] Fetching Bybit Linear tickers...");
             const allBybitTickers = await fetchBybitAllTickers();
@@ -966,21 +1002,15 @@ jobs:
               throw new Error("Failed to fetch Bybit tickers.");
             }
             const bybitUniverseCount = allBybitTickers.length;
-
             log("📡 [STEP 2/3] Fetching Binance testnet tickers...");
             const allBinanceTickers = await fetchBinanceTestnetTickers();
-            // Binance testnet failure is non-fatal — fall back to Bybit-only
             const useCrossExchange = allBinanceTickers.length > 0;
-
             log(`📡 [STEP 3/3] Computing symbol intersection (cross-exchange=${useCrossExchange})...`);
             const sharedTickers = useCrossExchange
               ? await getSharedSymbols(allBybitTickers, allBinanceTickers)
               : allBybitTickers.map(t => ({ ...t, binance_testnet: null }));
-
             log(`📊 Universe: Bybit=${bybitUniverseCount} | Binance-testnet=${allBinanceTickers.length} | Shared=${sharedTickers.length}`);
-
             const minVol24h = MIN_QV_ENV > 0 ? MIN_QV_ENV : 20000000;
-
             const filteredTickers = sharedTickers.filter(t =>
               t.symbol.endsWith("USDT") &&
               parseFloat(t.turnover24h) > minVol24h &&
@@ -989,26 +1019,21 @@ jobs:
                 (Date.now() - (state.cooldown[t.symbol.replace("USDT", "")] || 0) < COOLDOWN_MS))
             );
             log(`📈 After filters: ${filteredTickers.length} liquid, non-stable, non-cooldown SHARED symbols (min vol $${minVol24h / 1e6}M)`);
-
             if (filteredTickers.length === 0) {
               throw new Error("No shared symbols passed filters — check Binance testnet connectivity.");
             }
-
             const gainers = filteredTickers
               .filter(t => parseFloat(t.price24hPcnt) > 0)
               .sort((a, b) => parseFloat(b.price24hPcnt) - parseFloat(a.price24hPcnt));
             const losers = filteredTickers
               .filter(t => parseFloat(t.price24hPcnt) < 0)
               .sort((a, b) => parseFloat(a.price24hPcnt) - parseFloat(b.price24hPcnt));
-
             const takeEach = 5; // 5 gainers + 5 losers = 10
             log(`🏆 Selecting top ${takeEach} gainers + ${takeEach} losers from SHARED symbols.`);
-
             const topCandidates = [
               ...gainers.slice(0, takeEach),
               ...losers.slice(0, takeEach)
             ];
-
             log(`📋 Top shared candidates: ${topCandidates.map(t =>
               `${t.symbol}(BY:${(parseFloat(t.price24hPcnt)*100).toFixed(1)}%${t.binance_testnet ? `/BN:${(parseFloat(t.binance_testnet.price24hPcnt)*100).toFixed(1)}%` : ''})`
             ).join(', ')}`);
@@ -1038,7 +1063,7 @@ jobs:
                 ticker: cand
               });
               
-              await sleep(100); // Rate limit protection
+              await sleep(100);
             }
             log(`✅ [PHASE 1] Prepared ${analysisCandidates.length}/10 symbols for analysis\n`);
             // ========== PHASE 2: LIQUIDATION & 2X PROFIT ANALYSIS ==========
@@ -1047,14 +1072,13 @@ jobs:
             for (const cand of analysisCandidates) {
               log(`\n   🔬 Analyzing ${cand.symbol} @ $${cand.currentPrice}...`);
               
-              // Try both long and short
+              // Calculate both sides
               const longLiq = calculateLiquidationProbability(cand.mtfData, cand.currentPrice, 'long', LEVERAGE);
               const long2x = calculate2xProfitProbability(cand.mtfData, cand.currentPrice, 'long', LEVERAGE, longLiq);
               
               const shortLiq = calculateLiquidationProbability(cand.mtfData, cand.currentPrice, 'short', LEVERAGE);
               const short2x = calculate2xProfitProbability(cand.mtfData, cand.currentPrice, 'short', LEVERAGE, shortLiq);
               
-              // Choose best side (lowest liq + highest 2x)
               const longScore = long2x.p_2x_profit - 2 * longLiq.p_liquidation;
               const shortScore = short2x.p_2x_profit - 2 * shortLiq.p_liquidation;
               
@@ -1065,14 +1089,13 @@ jobs:
               
               log(`      LONG:  P(liq)=${longLiq.p_liquidation} P(2x)=${long2x.p_2x_profit} score=${longScore.toFixed(3)}`);
               log(`      SHORT: P(liq)=${shortLiq.p_liquidation} P(2x)=${short2x.p_2x_profit} score=${shortScore.toFixed(3)}`);
-              log(`      ✅ CHOSEN: ${bestSide.toUpperCase()} (score=${score.toFixed(3)})`);
-              log(`         Liq Price: $${liq.liq_price} (${liq.liq_distance_pct}% away)`);
-              log(`         Target: $${profit2x.target_price} (+${profit2x.target_profit_pct}%)`);
-              log(`         Momentum: 5m=${profit2x.momentum_5m}% 15m=${profit2x.momentum_15m}% aligned=${profit2x.momentum_aligned}`);
+              log(`      Initial best: ${bestSide.toUpperCase()} (score=${score.toFixed(3)})`);
               
               analyzed.push({
                 ...cand,
                 side: bestSide,
+                long_analysis: { liq: longLiq, profit: long2x, score: longScore },
+                short_analysis: { liq: shortLiq, profit: short2x, score: shortScore },
                 liq_analysis: liq,
                 profit_analysis: profit2x,
                 score: score,
@@ -1082,7 +1105,6 @@ jobs:
             }
             log(`\n✅ [PHASE 2] Analyzed ${analyzed.length} symbols\n`);
             
-            // Early exit if no symbols could be analyzed
             if (analyzed.length === 0) {
               throw new Error("No symbols survived analysis phase — aborting before validation wait.");
             }
@@ -1090,12 +1112,8 @@ jobs:
             log("🏆 [PHASE 3] Ranking by score (best to worst)...");
             analyzed.sort((a, b) => b.score - a.score);
             analyzed.forEach((item, idx) => {
-              log(`   ${idx + 1}. ${item.symbol} ${item.side.toUpperCase()} ` +
-                  `score=${item.score.toFixed(3)} ` +
-                  `P(liq)=${item.liq_analysis.p_liquidation} ` +
-                  `P(2x)=${item.profit_analysis.p_2x_profit}`);
+              log(`   ${idx + 1}. ${item.symbol} score=${item.score.toFixed(3)} P(liq)=${item.liq_analysis.p_liquidation} P(2x)=${item.profit_analysis.p_2x_profit}`);
             });
-            log(`\n✅ [PHASE 3] Top symbol: ${analyzed[0]?.symbol} ${analyzed[0]?.side.toUpperCase()}\n`);
             // ========== PHASE 4: 5-MINUTE PRICE PREDICTIONS ==========
             log("🔮 [PHASE 4] Generating 5-minute price predictions...");
             const predictions = analyzed.map(item => {
@@ -1120,7 +1138,6 @@ jobs:
             const validations = [];
             for (const pred of predictions) {
               try {
-                // Refetch all tickers to get the freshest data
                 const freshTickers = await fetchBybitAllTickers();
                 const current = freshTickers.find(t => t.symbol === pred.symbol);
                 
@@ -1151,9 +1168,9 @@ jobs:
               await sleep(100);
             }
             log(`\n✅ [PHASE 5] Validated ${validations.length} predictions\n`);
-            // ========== PHASE 6: FILTER BY ALIGNMENT & SEND IDEAS ==========
-            log("📤 [PHASE 6] Filtering aligned predictions and preparing ideas...");
-            const aligned = validations
+            // ========== PHASE 6: 15-MIN TRADES INSPECTOR & FINAL SELECTION ==========
+            log("📤 [PHASE 6] Inspecting last 15-min trades order flow and locking single directional trend...");
+            let aligned = validations
               .filter(v => v.aligned)
               .sort((a, b) => a.prediction_error_bps - b.prediction_error_bps);
             log(`   Aligned predictions: ${aligned.length}/${validations.length}`);
@@ -1166,16 +1183,38 @@ jobs:
                 log(`   ❌ Fallback failed: no validation data available. No ideas will be sent.`);
               }
             }
-            aligned.slice(0, TOP_N || 3).forEach((item, idx) => {
-              log(`   ${idx + 1}. ${item.symbol} ${item.side.toUpperCase()} ` +
-                  `error=${(item.prediction_error_bps || 999).toFixed(1)}bps ` +
-                  `score=${item.score.toFixed(3)}`);
-            });
-            // Build final ideas from aligned predictions
-            let selected = aligned.slice(0, TOP_N || 3).map(item => {
+
+            const candidatePicks = aligned.slice(0, TOP_N || 3);
+            const trendAdjusted = [];
+
+            // Look at last 15 min trades for each chosen coin
+            for (const item of candidatePicks) {
+              const { trend, stats } = await resolve15MinTradeTrend(item.symbol, item.actual_price, item.mtfData);
+              const activeSide = trend; // "long" or "short"
+              const dirAnalysis = activeSide === 'long' ? item.long_analysis : item.short_analysis;
+              const activeLiq = dirAnalysis?.liq || item.liq_analysis;
+              const activeProfit = dirAnalysis?.profit || item.profit_analysis;
+              const activeScore = dirAnalysis?.score ?? item.score;
+
+              log(`   🎯 [FINAL DIR] ${item.symbol}: 15m Trade Trend = ${activeSide.toUpperCase()} | NetTaker=$${Math.round(stats.netTaker/1000)}k | Target=$${activeProfit.target_price} | Liq=$${activeLiq.liq_price}`);
+
+              trendAdjusted.push({
+                ...item,
+                side: activeSide,
+                liq_analysis: activeLiq,
+                profit_analysis: activeProfit,
+                score: activeScore,
+                trades_15m_stats: stats
+              });
+              await sleep(100);
+            }
+
+            // Build final ideas using 15m Trade Flow direction
+            let selected = trendAdjusted.map(item => {
               const entry = item.actual_price;
               const tpPct = item.profit_analysis.target_profit_pct / 100;
               const slPct = item.liq_analysis.liq_distance_pct / 100;
+              const netTakerUSD = Math.round(item.trades_15m_stats?.netTaker || 0);
               
               return {
                 symbol: item.symbol,
@@ -1193,22 +1232,22 @@ jobs:
                 p_raw: item.profit_analysis.p_2x_profit,
                 ev_bps: item.profit_analysis.ev_bps,
                 exp_lcb_bps: item.profit_analysis.ev_bps,
-                regime: "momentum_2x",
-                style: "leveraged_validation",
+                regime: "momentum_15m_trend",
+                style: "trade_flow_15m",
                 confidence: clamp(Math.round((1 - (item.prediction_error_bps || 1000) / 1000) * 100), 0, 100),
                 hold_sec: 4 * 3600,
                 reasons: [{
+                  factor: "15m_Trade_Trend",
+                  value: `${item.side.toUpperCase()} (Net: $${Math.round(netTakerUSD/1000)}k)`,
+                  contribution: 40
+                }, {
                   factor: "Prediction_Alignment",
                   value: `${(item.prediction_error_bps || 999).toFixed(1)}bps`,
-                  contribution: clamp(Math.round((1 - (item.prediction_error_bps || 1000) / 1000) * 50), 0, 50)
+                  contribution: clamp(Math.round((1 - (item.prediction_error_bps || 1000) / 1000) * 35), 0, 35)
                 }, {
                   factor: "2x_Probability",
                   value: item.profit_analysis.p_2x_profit.toFixed(3),
-                  contribution: Math.round(item.profit_analysis.p_2x_profit * 30)
-                }, {
-                  factor: "Liq_Safety",
-                  value: item.liq_analysis.p_liquidation.toFixed(3),
-                  contribution: Math.round((1 - item.liq_analysis.p_liquidation) * 20)
+                  contribution: Math.round(item.profit_analysis.p_2x_profit * 25)
                 }],
                 leverage: LEVERAGE || 5,
                 liq_price: item.liq_analysis.liq_price,
@@ -1219,11 +1258,13 @@ jobs:
                 price_24h_pct: parseFloat(item.ticker.price24hPcnt) * 100,
                 funding_rate_raw: parseFloat(item.ticker.fundingRate),
                 volume_24h_usd: parseFloat(item.ticker.turnover24h),
+                trades_15m: item.trades_15m_stats,
                 flipped: false,
               };
             });
-            log(`\n✅ [PHASE 6] Prepared ${selected.length} final ideas for submission\n`);
-            const selectedWithFlipped = selected; // No flipping in this strategy
+            log(`\n✅ [PHASE 6] Prepared ${selected.length} pure directional ideas for submission (No Hedge)\n`);
+            
+            const selectedWithFlipped = selected;
             const wEv = softmax(selectedWithFlipped.map(x => x.exp_lcb_bps), 20);
             let picksV2 = selectedWithFlipped.map((x, i) => {
               const mid = x.mark_price;
@@ -1241,7 +1282,7 @@ jobs:
                 }
               }
               const idea_id = uuidv4();
-              const client_order_id = mkClientOrderId("byh");
+              const client_order_id = mkClientOrderId("byt");
               const ttl = clamp(Math.round((x.hold_sec || 3600) + i * 12), TTL_MIN, TTL_MAX);
               const size_bps = (Number(process.env.FORCE_SIZE_BPS || "0") > 0) ? Math.round(Number(process.env.FORCE_SIZE_BPS)) : (x.sl_bps > 0 ? Math.min(220, Math.round((wEv[i] * TARGET_PORT_RISK_BPS / x.sl_bps) * 100)) : 0);
               return {
@@ -1253,52 +1294,23 @@ jobs:
                 p_raw: x.p_raw, calib_key: `side:${x.side}|regime:${x.regime}`, regime: x.regime, ttl_sec: ttl, size_bps,
                 predicted: {
                   ts_ms: Date.now(), p_cal: x.p_lcb, ev_bps: x.exp_lcb_bps ?? x.exp_bps, confidence_score: x.confidence,
-                  flipped: x.flipped || false, vol_1h_pct: x.price_24h_pct, funding_rate: Math.abs(x.funding_rate_raw || 0),
+                  flipped: false, vol_1h_pct: x.price_24h_pct, funding_rate: Math.abs(x.funding_rate_raw || 0),
                   oi_delta_pct: 0, volume_1h_usd: x.volume_24h_usd, basis_bps: 0,
-                  hedge_confidence: x.confidence
+                  trend_15m_net_usd: x.trades_15m?.netTaker || 0
                 },
                 confidence: x.confidence, reasons: x.reasons,
                 reasons_text: (x.reasons || []).slice(0, 3).map(r => `${r.factor}:${r.value}(${r.contribution >= 0 ? "+" : ""}${r.contribution})`),
-                hedge_metrics: {
+                trend_metrics: {
                   price_24h_pct: x.price_24h_pct, funding_rate_raw: x.funding_rate_raw,
                   volume_24h_usd: x.volume_24h_usd, mark_price: x.mark_price,
                   liq_price: x.liq_price, target_price: x.target_price,
-                  prediction_error_bps: x.prediction_error_bps, score: x.score
+                  prediction_error_bps: x.prediction_error_bps, score: x.score,
+                  trades_15m: x.trades_15m
                 }
               };
             });
-            if (HEDGE) {
-              const flippedPicks = picksV2.map(orig => {
-                const flippedSide = orig.side === "long" ? "short" : "long";
-                const mid = orig.entry_mid;
-                const slF = orig.sl_bps / 10000, tpF = orig.tp_bps / 10000;
-                let entry_limit = null, tp_abs = null, sl_abs = null;
-                if (mid != null) {
-                  if (flippedSide === "long") {
-                    entry_limit = mid * (1 - Math.max(0.001, slF * 0.5));
-                    tp_abs = entry_limit * (1 + tpF);
-                    sl_abs = entry_limit * (1 - slF);
-                  } else {
-                    entry_limit = mid * (1 + slF);
-                    tp_abs = entry_limit * (1 - tpF);
-                    sl_abs = entry_limit * (1 + slF);
-                  }
-                }
-                return {
-                  ...orig,
-                  idea_id: uuidv4(),
-                  client_order_id: mkClientOrderId("byh"),
-                  side: flippedSide,
-                  entry_limit, tp_abs, sl_abs,
-                  calib_key: `side:${flippedSide}|regime:${orig.regime}`,
-                  hedge_pair_of: orig.idea_id,
-                  is_hedge_flip: true
-                  // size_bps intentionally NOT modified — full size on both legs (2x total exposure)
-                };
-              });
-              picksV2 = [...picksV2, ...flippedPicks];
-              log(`🔁 HEDGE ON: ${picksV2.length} ideas total (${picksV2.length / 2} pairs, long+short each, full size both legs)`);
-            }
+
+            // NO HEDGE DUALITY: picksV2 remains purely single-directional aligned with 15m order flow
             const toV1Compat = (pv2) => ({
               idea_id: pv2.idea_id, client_order_id: pv2.client_order_id, symbol: pv2.symbol, symbol_full: pv2.symbol_full,
               quote: pv2.quote, side: pv2.side, rank: pv2.rank, entry_policy: "smart_swing_limit", entry_type: "limit",
@@ -1312,12 +1324,12 @@ jobs:
                     target_exchange: pv2.target_exchange, market_type: pv2.market_type, margin_mode: pv2.margin_mode,
                     leverage: pv2.leverage, entry_policy_override: pv2.entry_policy, exec: pv2.exec }
               }},
-              confidence: pv2.confidence, reasons: pv2.reasons, reasons_text: pv2.reasons_text, hedge_metrics: pv2.hedge_metrics
+              confidence: pv2.confidence, reasons: pv2.reasons, reasons_text: pv2.reasons_text, trend_metrics: pv2.trend_metrics
             });
             let picks = picksV2.map(toV1Compat);
             try {
-              const maxVolPick = Math.max(...picks.map(p => Math.abs(p.predicted?.vol_1h_pct || 1))); // Using 24h pct as vol proxy
-              if (maxVolPick > 15) { // Adjusted threshold for 24h change
+              const maxVolPick = Math.max(...picks.map(p => Math.abs(p.predicted?.vol_1h_pct || 1)));
+              if (maxVolPick > 15) {
                 const scale = clamp(15 / maxVolPick, 0.4, 1);
                 picks = picks.map(p => ({ ...p, size_bps: Math.max(4, Math.round(p.size_bps * scale)) }));
                 log("[gha] High 24h volatility detected, scaling sizes by", scale.toFixed(2));
@@ -1330,12 +1342,12 @@ jobs:
                 state.cooldown_side[p.symbol] = { side: p.side, ts_ms: nowMs };
                 state.pending.push({
                   ts: ideasTs, ts_ms: nowMs, ttl_ts_ms: nowMs + p.ttl_sec * 1000,
-                  symbolFull: p.symbol_full, flipped: p.predicted?.flipped || false, base: p.symbol, quote: p.quote, side: p.side,
+                  symbolFull: p.symbol_full, flipped: false, base: p.symbol, quote: p.quote, side: p.side,
                   entry_limit: p.entry_limit, tp_abs: p.tp_abs, sl_abs: p.sl_abs, hold_sec: p.ttl_sec, tp_bps: p.tp_bps, sl_bps: p.sl_bps,
                   cost_bps: p.cost_bps, tier: p.tier || "confidence", p_lcb: p.p_lcb, p_raw: p.p_raw, calib_key: p.calib_key,
-                  predicted: p.predicted, regime: p.regime, decision_context: { source: "bybit_linear_gainers_losers", hedge_metrics: p.hedge_metrics },
+                  predicted: p.predicted, regime: p.regime, decision_context: { source: "bybit_linear_15m_trade_flow", trend_metrics: p.trend_metrics },
                   notional_usd: NOTIONAL, size_bps: p.size_bps, idea_id: p.idea_id, client_order_id: p.client_order_id,
-                  hedge_metrics: p.hedge_metrics, status: "planned", entry_ts_ms: null, entry_price: null, qty: null
+                  trend_metrics: p.trend_metrics, status: "planned", entry_ts_ms: null, entry_price: null, qty: null
                 });
               }
               if (state.pending.length > 550) state.pending = state.pending.slice(-550);
@@ -1343,28 +1355,28 @@ jobs:
             } catch (e) { log("state update warn", e?.message || e); }
             const auditOut = buildAuditOutputs(state);
             await saveState(persist, state, auditOut, 2, true);
-            for (const p of picks) log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} 24h_chg=${(p.hedge_metrics?.price_24h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
+            for (const p of picks) log(`idea ${p.symbol_full} ${p.side.toUpperCase()} conf=${p.confidence} 24h_chg=${(p.trend_metrics?.price_24h_pct || 0).toFixed(2)}% reasons=${(p.reasons_text || []).join("; ")}`);
             const ideaLogs = picks.map(p => ({
-              symbol: p.symbol_full, side: p.side, flipped: p.predicted?.flipped || false, confidence: p.confidence,
-              price_24h_pct: +(p.hedge_metrics?.price_24h_pct || 0).toFixed(2),
-              funding_rate: +(p.hedge_metrics?.funding_rate_raw || 0).toFixed(5),
-              volume_24h_usd: Math.round((p.hedge_metrics?.volume_24h_usd || 0) / 1e6) + "M", reasons: p.reasons_text,
+              symbol: p.symbol_full, side: p.side, flipped: false, confidence: p.confidence,
+              price_24h_pct: +(p.trend_metrics?.price_24h_pct || 0).toFixed(2),
+              funding_rate: +(p.trend_metrics?.funding_rate_raw || 0).toFixed(5),
+              volume_24h_usd: Math.round((p.trend_metrics?.volume_24h_usd || 0) / 1e6) + "M", reasons: p.reasons_text,
               p_cal: +p.p_lcb.toFixed(3), ev_bps: p.ev_bps, idea_id: p.idea_id
             }));
             const meta = {
               origin: "github_actions", reason, exchange: "bybit_linear", execution_exchange: "bybit_linear",
               strategy: STRATEGY_NAME, model_version: MODEL_VERSION, schema_version: SCHEMA_VERSION, git_sha: GIT_SHA,
               config_hash: CONFIG_HASH,
-              counts: { bybit_universe: bybitUniverseCount, metrics_fetched: filteredTickers.length, selected: picks.length, hedge_mode: HEDGE, symbols_analyzed: HEDGE ? picks.length/2 : picks.length },
+              counts: { bybit_universe: bybitUniverseCount, metrics_fetched: filteredTickers.length, selected: picks.length, hedge_mode: false, symbols_analyzed: picks.length },
               dd_gate: { pnl24_bps, peak_dd_bps, throttle },
               tod: { active: S_H != null && E_H != null, start: S_H, end: E_H },
               heartbeat: { mismatches: 0, zombies: 0 }, tier: selectionTier, idea_logs: ideaLogs,
               calibration_health: calibHealth,
-              extras: { v2_ideas: picksV2, features_requested: ["maker_join", "post_only", "linear", "hedge_trading", "bybit_execution"] }
+              extras: { v2_ideas: picksV2, features_requested: ["maker_join", "post_only", "linear", "15m_trade_flow", "bybit_execution"] }
             };
             const payload = { ts: new Date().toISOString(), mode: "normal", source: "external_pusher", meta, top_n: picks.length || 0, ideas: picks || [] };
             
-            log(`pushing ${picks.length} ideas (${selectionTier}) to ${PUSH_URL}`);
+            log(`pushing ${picks.length} pure 15m trend ideas (${selectionTier}) to ${PUSH_URL}`);
             try {
               const r = await fetchWithTimeout(PUSH_URL, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN }, body: JSON.stringify(payload) }, 15000);
               let txt = ""; try { txt = await r.text(); } catch { }
@@ -1372,7 +1384,7 @@ jobs:
             } catch (e) { log("push failed", e?.message || e); }
             if (PUSH_URL_V2) {
               const payloadV2 = { ts: new Date().toISOString(), mode: "normal", source: "external_pusher",
-                meta: { origin: "github_actions_v2_bybit", strategy: "bybit-hedge-ultimate", data_source: "bybit_linear_gainers_losers", execution: "bybit_linear" },
+                meta: { origin: "github_actions_v2_bybit", strategy: "bybit-trend-ultimate", data_source: "bybit_linear_15m_trade_flow", execution: "bybit_linear" },
                 top_n: picksV2.length, ideas: picksV2 };
               log(`pushing ${picksV2.length} v2 ideas to ${PUSH_URL_V2}`);
               try {
