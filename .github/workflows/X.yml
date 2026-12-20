@@ -1,443 +1,562 @@
-0
-name: Ideas Pusher (Top 20 5M Buyer Incline & Long-Only)
+name: Ideas Pusher V4 (Adaptive Multi-Strategy · Scored Rank · RR 4:1)
 
 on:
-  repository_dispatch:
-    types: [run_X]
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      resume_ack:
+        description: 'Paste the pause anchor number from the log to re-enable live pushes. Leave empty otherwise.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
-  group: ideas-pusher-5m-buyer-incline
+  group: ideas-adaptive-v4
   cancel-in-progress: false
 
 jobs:
-  push-ideas:
+  push:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
+      PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+      WORKER_PUSH_URL_V2: ${{ secrets.WORKER_PUSH_URL_V2 }}
+      GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+      GIST_ID: ${{ secrets.GIST_ID }}
+      NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
+      LIVE_RESUME_ACK: ${{ inputs.resume_ack }}
+      BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
+      UNIVERSE_SIZE: "150"
+      RR_TARGET: "4"
+      COST_PCT_RT: "0.12"
+      ENTRY_TTL_MIN: "5"
+      LIFE_SWEEP_MIN: "60"
+      LIFE_PULLBACK_MIN: "120"
+      LIFE_COMPRESSION_MIN: "60"
+      LIFE_RETEST_MIN: "90"
+      RISK_BASE_PCT: "0.5"
+      LOSS_PAUSE_STREAK: "5"
+      KILL_SWITCH_ENABLED: "true"
+      KILL_MIN_SAMPLE: "30"
+      MIN_SCORE_THRESHOLD: "0"
+      COOLDOWN_MIN: "30"
+      HIST_PRIOR_K: "50"
+      MAX_TAPE_AGE_SEC: "30"
+      BINANCE_CROSSCHECK: "true"
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
+      - name: Setup Node 20
         uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Scan 5M Trades & Push Long-Only Ideas
-        env:
-          WORKER_URL: ${{ secrets.WORKER_URL }}
-          WORKER_PUSH_SECRET: ${{ secrets.WORKER_PUSH_SECRET }}
-          GIST_TOKEN: ${{ secrets.PAT || secrets.GH_PAT || secrets.GIST_TOKEN || secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          BYBIT_PROXY: 'https://6uavkdheat.apps.bot-hosting.cloud'
-          BINANCE_PROXY: 'https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet'
-          TOP_N: '2'
+      - name: Run pusher
+        shell: bash
         run: |
           set -euo pipefail
-
-          if [ -z "${WORKER_URL:-}" ]; then
-            echo "[gha] ❌ Missing WORKER_URL secret."
+          if [[ -z "${WORKER_PUSH_URL:-}" || -z "${PUSH_TOKEN:-}" ]]; then
+            echo "[gha] Missing WORKER_PUSH_URL or PUSH_TOKEN"
             exit 1
           fi
+          set +e
+          node - <<'NODE'
+          (async () => {
+          'use strict';
+          const crypto = require('crypto');
 
-          node - <<'NODE_SCRIPT'
-          const https = require('https');
-          const http = require('http');
+          /* ═════════════ ENV / CONFIG ═════════════ */
+          const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
+          const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
+          const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
 
-          const BYBIT_PROXY = (process.env.BYBIT_PROXY || 'https://6uavkdheat.apps.bot-hosting.cloud').replace(/\/+$/, '');
-          const BINANCE_PROXY = (process.env.BINANCE_PROXY || 'https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet').replace(/\/+$/, '');
-          const WORKER_URL = process.env.WORKER_URL;
-          const WORKER_PUSH_SECRET = process.env.WORKER_PUSH_SECRET || '';
-          const TOP_N = parseInt(process.env.TOP_N || '2', 10);
-          const GITHUB_TOKEN = process.env.GIST_TOKEN || process.env.GITHUB_TOKEN || '';
-          const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
+          const UA           = 'gh-actions-ideas-v4/4.0.0';
+          const BYBIT_PROXY  = env('BYBIT_PROXY', '').replace(/\/+$/, '');
+          const PUSH_URL     = env('WORKER_PUSH_URL', '');
+          const PUSH_TOKEN   = env('PUSH_TOKEN', '');
+          const PUSH_URL_V2  = env('WORKER_PUSH_URL_V2', '');
+          const GIST_TOKEN   = env('GIST_TOKEN', '');
+          const GIST_ID      = env('GIST_ID', '');
+          const RESUME_ACK   = env('LIVE_RESUME_ACK', '');
+          const REF_NOTIONAL = num('NOTIONAL_USD', 300);
+          const GH_HEADERS   = { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' };
 
-          const MIN_2H_RANGE_PCT = 2.0;       // Minimum 2h high/low range
-          const ABSORPTION_TARGET_PCT = 75.0; // Benchmark for same-price concentration
-          const MIN_SCORE_THRESHOLD = 50.0;   // Hard threshold to qualify
+          const C = {
+            universeSize:    num('UNIVERSE_SIZE', 150),
+            rr:              num('RR_TARGET', 4),
+            costPctRT:       num('COST_PCT_RT', 0.12),     // round-trip fees + slippage, % of notional
+            entryTtlMin:     num('ENTRY_TTL_MIN', 5),
+            life: {
+              sweep:         num('LIFE_SWEEP_MIN', 60),
+              pullback:      num('LIFE_PULLBACK_MIN', 120),
+              compression:   num('LIFE_COMPRESSION_MIN', 60),
+              retest:        num('LIFE_RETEST_MIN', 90),
+            },
+            riskBasePct:     num('RISK_BASE_PCT', 0.5),
+            lossPauseStreak: num('LOSS_PAUSE_STREAK', 5),
+            killEnabled:     flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:   num('KILL_MIN_SAMPLE', 30),
+            minScore:        num('MIN_SCORE_THRESHOLD', 0),  // spec: no minimum
+            cooldownMin:     num('COOLDOWN_MIN', 30),
+            priorK:          num('HIST_PRIOR_K', 50),
+            maxTapeAgeSec:   num('MAX_TAPE_AGE_SEC', 30),
+            binanceCheck:    flag('BINANCE_CROSSCHECK', true),
+            historyCap:      1000,
+          };
 
-          function fetchJson(url, options = {}) {
-            return new Promise((resolve, reject) => {
-              const u = new URL(url);
-              const client = u.protocol === 'http:' ? http : https;
-              const req = client.request(u, {
-                method: options.method || 'GET',
-                headers: {
-                  'User-Agent': 'Mozilla/5.0 (GitHubActions-5MBuyerIncline-LongOnly)',
-                  'Accept': 'application/json',
-                  ...(options.headers || {})
-                },
-                timeout: options.timeout || 10000
-              }, (res) => {
-                let data = '';
-                res.on('data', chunk => data += chunk);
-                res.on('end', () => {
-                  try {
-                    const parsed = JSON.parse(data);
-                    resolve({ status: res.statusCode, data: parsed, raw: data });
-                  } catch (e) {
-                    resolve({ status: res.statusCode, data: null, raw: data });
-                  }
-                });
-              });
-              req.on('error', reject);
-              req.on('timeout', () => {
-                req.destroy();
-                reject(new Error(`Timeout fetching ${url}`));
-              });
-              if (options.body) {
-                req.write(typeof options.body === 'string' ? options.body : JSON.stringify(options.body));
+          // Layer 1 weights (sum = 100)
+          const W = { htf: 12, structure: 12, liquidity: 10, room: 15, entry: 10, flow: 8, accel: 6,
+                      absorb: 7, volume: 5, vol: 5, market: 5, exec: 5 };
+          const HTF_W = { sweep: 0.35, pullback: 1.0, compression: 0.6, retest: 0.7 };
+          const WIN = [15, 30, 60, 180, 300];
+          const WIN_W = { 15: 0.10, 30: 0.15, 60: 0.25, 180: 0.30, 300: 0.20 };
+          const ROOM_PTS = [[0.5,0],[1,1],[1.5,3],[2,5],[2.5,7],[3,9],[3.5,11],[4,13],[5,15]];
+          const RISK_SCHEDULE = [1.0, 0.8, 0.6, 0.4, 0.2];  // x RISK_BASE_PCT by consecutive losses
+
+          /* ═════════════ HELPERS ═════════════ */
+          const log    = (...a) => console.log('[gha]', ...a);
+          const sleep  = ms => new Promise(r => setTimeout(r, ms));
+          const clamp  = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+          const ramp   = (x, a, b) => clamp((x - a) / (b - a), 0, 1);  // 0 at a, 1 at b (works descending)
+          const avg    = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+          const sum    = a => a.reduce((s, v) => s + v, 0);
+          const decimalsOf = tick => (String(tick).split('.')[1] || '').length;
+          const bucketOf = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
+          const interp = (x, pts) => {
+            if (x <= pts[0][0]) return pts[0][1];
+            for (let i = 1; i < pts.length; i++) {
+              if (x <= pts[i][0]) {
+                const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
               }
-              req.end();
-            });
-          }
-
-          async function triggerNewRunX() {
-            if (!GITHUB_TOKEN || !GITHUB_REPOSITORY) {
-              console.log("[gha] ⚠️ GITHUB_TOKEN or GITHUB_REPOSITORY not provided. Cannot auto-trigger run_X.");
-              return;
             }
+            return pts[pts.length - 1][1];
+          };
 
-            console.log(`[gha] ⚡ [AUTO-RELOAD] Immediately dispatching 'run_X' to ${GITHUB_REPOSITORY}...`);
-
-            // Method 1: repository_dispatch
+          async function fetchT(url, opts = {}, ms = 9000) {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), ms);
             try {
-              const dispatchUrl = `https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches`;
-              const res = await fetchJson(dispatchUrl, {
-                method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${GITHUB_TOKEN}`,
-                  'Accept': 'application/vnd.github+json',
-                  'X-GitHub-Api-Version': '2022-11-28',
-                  'Content-Type': 'application/json'
-                },
-                body: {
-                  event_type: 'run_X',
-                  client_payload: {
-                    reason: 'score_below_50_retrigger',
-                    timestamp: Date.now()
-                  }
-                }
-              });
+              return await fetch(url, { ...opts, signal: ac.signal,
+                headers: { 'User-Agent': UA, ...(opts.headers || {}) } });
+            } finally { clearTimeout(timer); }
+          }
 
-              if (res.status === 204) {
-                console.log("[gha] ✅ Successfully triggered 'run_X' via repository_dispatch.");
-                return;
-              } else {
-                console.log(`[gha] ⚠️ repository_dispatch status ${res.status}: ${res.raw}`);
-              }
-            } catch (err) {
-              console.log(`[gha] ⚠️ repository_dispatch failed: ${err.message}`);
+          /* ═════════════ MARKET DATA ═════════════ */
+          async function bybit(path) {
+            for (const base of [BYBIT_PROXY, 'https://api.bybit.com'].filter(Boolean)) {
+              try {
+                const r = await fetchT(`${base}${path}`);
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (j?.retCode === 0) return j.result;
+              } catch {}
             }
+            return null;
+          }
 
-            // Method 2: workflow_dispatch fallback
+          async function binanceSet() {   // mainnet only; used as reliability input, never as a gate
             try {
-              const workflowUrl = `https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/ideas.yml/dispatches`;
-              const res2 = await fetchJson(workflowUrl, {
-                method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${GITHUB_TOKEN}`,
-                  'Accept': 'application/vnd.github+json',
-                  'X-GitHub-Api-Version': '2022-11-28',
-                  'Content-Type': 'application/json'
-                },
-                body: { ref: 'main' }
-              });
-
-              if (res2.status === 204) {
-                console.log("[gha] ✅ Successfully triggered workflow via workflow_dispatch.");
-              } else {
-                console.log(`[gha] ⚠️ workflow_dispatch status ${res2.status}: ${res2.raw}`);
-                console.log("[gha] 💡 Note: If you received 404, please add a repository secret named 'PAT' with 'repo' and 'workflow' scope.");
-              }
-            } catch (err) {
-              console.log(`[gha] ⚠️ workflow_dispatch fallback failed: ${err.message}`);
-            }
+              const r = await fetchT('https://fapi.binance.com/fapi/v1/exchangeInfo', {}, 9000);
+              if (!r.ok) return null;
+              const j = await r.json();
+              const set = new Set((j.symbols || [])
+                .filter(s => s.quoteAsset === 'USDT' && s.status === 'TRADING').map(s => s.symbol));
+              return set.size ? set : null;
+            } catch { return null; }
           }
 
-          async function getBinanceUsdtUniverse() {
-            console.log(`[gha] 📡 Fetching Binance Futures universe via proxy (${BINANCE_PROXY})...`);
-            const url = `${BINANCE_PROXY}/fapi/v1/exchangeInfo`;
-            const res = await fetchJson(url);
-            if (!res.data || !Array.isArray(res.data.symbols)) {
-              throw new Error(`Failed to fetch Binance exchangeInfo: status ${res.status}`);
-            }
-            const activeSet = new Set();
-            for (const s of res.data.symbols) {
-              if (s.quoteAsset === 'USDT' && s.contractType === 'PERPETUAL' && s.status === 'TRADING') {
-                activeSet.add(s.symbol);
-              }
-            }
-            console.log(`[gha] ✅ Binance USDT futures pairs found: ${activeSet.size}`);
-            return activeSet;
+          // Bybit kline rows: [start, open, high, low, close, volume, turnover], newest first
+          function toBars(list, intervalMin, nowMs) {
+            return list
+              .map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }))
+              .filter(b => b.h > 0 && b.l > 0 && b.c > 0 && b.t + intervalMin * 60000 <= nowMs) // closed only
+              .reverse();
+          }
+          async function klines(sym, interval, limit, nowMs) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${sym}&interval=${interval}&limit=${limit}`);
+            return Array.isArray(r?.list) && r.list.length ? toBars(r.list, interval, nowMs) : null;
+          }
+          async function klinesFrom(sym, startMs, nowMs) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${sym}&interval=1&start=${startMs}&limit=1000`);
+            return Array.isArray(r?.list) && r.list.length ? toBars(r.list, 1, nowMs) : null;
+          }
+          async function tapeOf(sym, now) {
+            const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${sym}&limit=1000`);
+            if (!Array.isArray(r?.list) || !r.list.length) return null;
+            const trades = r.list
+              .map(t => ({ p: +t.price, q: +t.size || 0, buy: String(t.side).toLowerCase() === 'buy', t: +t.time }))
+              .filter(t => t.p > 0 && t.q > 0 && t.t > 0)
+              .map(t => ({ ...t, notional: t.p * t.q }))
+              .sort((a, b) => a.t - b.t);
+            if (trades.length < 20) return null;
+            const newest = trades[trades.length - 1];
+            const cnt = new Map();
+            for (const t of trades) cnt.set(t.p, (cnt.get(t.p) || 0) + 1);
+            const ns = trades.map(t => t.notional).sort((a, b) => a - b);
+            return {
+              trades, lastPrice: newest.p, count: trades.length,
+              ageSec: (now - newest.t) / 1000,
+              spanSec: (now - trades[0].t) / 1000,
+              cluster: Math.max(...cnt.values()) / trades.length,
+              p90: ns[Math.floor(0.9 * (ns.length - 1))],
+            };
+          }
+          async function bookOf(sym) {
+            const r = await bybit(`/v5/market/orderbook?category=linear&symbol=${sym}&limit=50`);
+            if (!Array.isArray(r?.b) || !Array.isArray(r?.a)) return null;
+            const bids = r.b.map(x => ({ p: +x[0], q: +x[1] })).filter(x => x.p > 0 && x.q > 0).sort((a, b) => b.p - a.p);
+            const asks = r.a.map(x => ({ p: +x[0], q: +x[1] })).filter(x => x.p > 0 && x.q > 0).sort((a, b) => a.p - b.p);
+            return bids.length && asks.length ? { bids, asks } : null;
+          }
+          async function instrumentOf(sym) {
+            const r = await bybit(`/v5/market/instruments-info?category=linear&symbol=${sym}`);
+            const it = Array.isArray(r?.list) ? r.list[0] : null;
+            if (!it || (it.status && it.status !== 'Trading')) return null;
+            const tick = +it.priceFilter?.tickSize, minQty = +it.lotSizeFilter?.minOrderQty, qtyStep = +it.lotSizeFilter?.qtyStep;
+            return tick > 0 ? { tick, minQty, qtyStep } : null;
+          }
+          async function universe() {
+            const t = await bybit('/v5/market/tickers?category=linear');
+            if (!Array.isArray(t?.list)) return null;
+            const list = t.list
+              .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0, chg: +x.price24hPcnt || 0 }))
+              .filter(x => x.symbol.endsWith('USDT') && x.last > 0 && x.turnover > 0)
+              .sort((a, b) => b.turnover - a.turnover)
+              .slice(0, C.universeSize);   // no turnover floor: low liquidity is a score, not a gate
+            if (list.length < 20) return null;
+            return { list, breadth: list.filter(x => x.chg > 0).length / list.length };
+          }
+          async function btcContext(nowMs) {
+            const k = await klines('BTCUSDT', 5, 200, nowMs);
+            if (!k || k.length < 10) return null;
+            const N = k.length, c = k[N - 1].c;
+            return {
+              m5:  (c - k[N - 2].c) / k[N - 2].c * 100,
+              m15: (c - k[N - 4].c) / k[N - 4].c * 100,
+              m30: (c - k[N - 7].c) / k[N - 7].c * 100,
+              atr5Pct: atr(k) / c * 100,
+            };
+          }
+          async function symbolData(sym, turnover) {
+            const nowMs = Date.now();
+            const [b1, b5, b15, b60, tape, book] = await Promise.all([
+              klines(sym, 1, 200, nowMs), klines(sym, 5, 200, nowMs),
+              klines(sym, 15, 200, nowMs), klines(sym, 60, 200, nowMs),
+              tapeOf(sym, nowMs), bookOf(sym),
+            ]);
+            if (!b1 || !b5 || !b15 || !b60 || !tape || !book) return { reason: 'missing_data' };
+            if (b1.length < 30 || b5.length < 80 || b15.length < 60 || b60.length < 60) return { reason: 'short_history' };
+            if (tape.ageSec > C.maxTapeAgeSec) return { reason: 'stale_tape' };
+            return { d: { sym, b1, b5, b15, b60, tape, book, turnover } };
           }
 
-          async function getBybitLinearTickers() {
-            console.log(`[gha] 📡 Fetching Bybit linear universe via proxy (${BYBIT_PROXY})...`);
-            const url = `${BYBIT_PROXY}/v5/market/tickers?category=linear`;
-            const res = await fetchJson(url);
-            if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list)) {
-              throw new Error(`Failed to fetch Bybit tickers: ${JSON.stringify(res.data)}`);
+          /* ═════════════ INDICATORS ═════════════ */
+          function ema(vals, p) {
+            if (!vals.length) return NaN;
+            const k = 2 / (p + 1);
+            let e = vals[0];
+            for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
+            return e;
+          }
+          function trs(bars) {
+            const out = [];
+            for (let i = 1; i < bars.length; i++) {
+              const b = bars[i], pc = bars[i - 1].c;
+              out.push(Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc)));
             }
-            return res.data.result.list;
+            return out;
+          }
+          const atr = (bars, n = 14) => avg(trs(bars).slice(-n));
+          function pivots(bars, k, high) {   // confirmed fractal pivots
+            const out = [];
+            for (let i = k; i < bars.length - k; i++) {
+              let ok = true;
+              for (let j = i - k; j <= i + k; j++) {
+                if (j === i) continue;
+                if (high ? bars[j].h >= bars[i].h : bars[j].l <= bars[i].l) { ok = false; break; }
+              }
+              if (ok) out.push({ i, p: high ? bars[i].h : bars[i].l });
+            }
+            return out;
+          }
+          function trendOf(bars, atrv) {
+            const cl = bars.map(b => b.c);
+            return clamp((ema(cl, 20) - ema(cl, 50)) / (0.5 * atrv), -1, 1);
           }
 
-          async function getBybit2hRange(symbol) {
-            try {
-              const url = `${BYBIT_PROXY}/v5/market/kline?category=linear&symbol=${symbol}&interval=15&limit=8`;
-              const res = await fetchJson(url);
-              if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list) || res.data.result.list.length < 4) {
-                return null;
-              }
-              const klines = res.data.result.list;
-              let highest = -Infinity;
-              let lowest = Infinity;
-              for (const k of klines) {
-                const high = parseFloat(k[2]);
-                const low = parseFloat(k[3]);
-                if (!isNaN(high) && high > highest) highest = high;
-                if (!isNaN(low) && low < lowest) lowest = low;
-              }
-              if (lowest <= 0 || highest <= lowest) return null;
-              const rangePct = ((highest - lowest) / lowest) * 100;
-              const lastClose = parseFloat(klines[0][4]);
-              return { rangePct, highest, lowest, lastClose };
-            } catch (e) {
-              return null;
+          /* ═════════════ TAPE FEATURES ═════════════ */
+          function flowWindows(tape, now) {
+            const out = {};
+            for (const w of WIN) {
+              const ts = tape.trades.filter(t => t.t >= now - w * 1000);
+              if (tape.spanSec < w * 0.9 || ts.length < 3) { out[w] = null; continue; }   // coverage unknown
+              let bn = 0, sn = 0, bc = 0, sc = 0;
+              for (const t of ts) { if (t.buy) { bn += t.notional; bc++; } else { sn += t.notional; sc++; } }
+              const imbN = bn + sn > 0 ? (bn - sn) / (bn + sn) : 0;
+              const imbC = bc + sc > 0 ? (bc - sc) / (bc + sc) : 0;
+              out[w] = { imb: 0.6 * imbN + 0.4 * imbC, n: ts.length, bn, sn, p0: ts[0].p };
             }
+            return out;
+          }
+          function largeImbalance(tape) {   // symbol-relative large trades (>= 90th pct notional)
+            let lb = 0, ls = 0;
+            for (const t of tape.trades) if (t.notional >= tape.p90) { if (t.buy) lb += t.notional; else ls += t.notional; }
+            return lb + ls > 0 ? (lb - ls) / (lb + ls) : 0;
           }
 
-          async function getBybit5mTradesAndBuyerIncline(symbol) {
-            try {
-              const url = `${BYBIT_PROXY}/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`;
-              const res = await fetchJson(url);
-              if (!res.data || res.data.retCode !== 0 || !res.data.result || !Array.isArray(res.data.result.list) || res.data.result.list.length === 0) {
-                return null;
-              }
-
-              const trades = res.data.result.list;
-              const now = Date.now();
-              const fiveMinAgo = now - (5 * 60 * 1000);
-
-              const trades5m = trades.filter(t => parseInt(t.time, 10) >= fiveMinAgo);
-              if (trades5m.length < 15) return null;
-
-              const priceCounts = {};
-              let maxSamePriceCount = 0;
-              let dominantPrice = parseFloat(trades5m[0].price);
-
-              let buyCount = 0;
-              let sellCount = 0;
-              let buyVolumeUsd = 0;
-              let sellVolumeUsd = 0;
-
-              for (const t of trades5m) {
-                const pStr = t.price;
-                const pNum = parseFloat(pStr);
-                const size = parseFloat(t.size) || 0;
-                const notional = pNum * size;
-
-                priceCounts[pStr] = (priceCounts[pStr] || 0) + 1;
-                if (priceCounts[pStr] > maxSamePriceCount) {
-                  maxSamePriceCount = priceCounts[pStr];
-                  dominantPrice = pNum;
-                }
-
-                const side = String(t.side || '').toLowerCase();
-                if (side === 'buy') {
-                  buyCount++;
-                  buyVolumeUsd += notional;
-                } else {
-                  sellCount++;
-                  sellVolumeUsd += notional;
-                }
-              }
-
-              const totalTrades = trades5m.length;
-              const clusterRatio = maxSamePriceCount / totalTrades;
-              const proximityPct = (clusterRatio / (ABSORPTION_TARGET_PCT / 100)) * 100;
-
-              const totalCount = buyCount + sellCount || 1;
-              const totalVolumeUsd = buyVolumeUsd + sellVolumeUsd || 1;
-              const buyCountRatio = buyCount / totalCount;
-              const buyVolRatio = buyVolumeUsd / totalVolumeUsd;
-              const overallBuyIncline = (buyVolRatio * 0.60) + (buyCountRatio * 0.40);
-
-              return {
-                totalTrades5m: totalTrades,
-                maxSamePriceCount,
-                dominantPrice,
-                clusterRatio: clusterRatio * 100,
-                proximityPct,
-                buyCountRatio: buyCountRatio * 100,
-                buyVolRatio: buyVolRatio * 100,
-                overallBuyIncline: overallBuyIncline * 100
-              };
-            } catch (e) {
-              return null;
+          /* ═════════════ STRATEGIES (geometry + structure; always produce a candidate) ═════════════ */
+          function stratSweep(s, c) {
+            const L = s > 0, b = c.b5, N = b.length;
+            const ref = b.slice(N - 45, N - 5), rec = b.slice(N - 5);
+            const level = L ? Math.min(...ref.map(x => x.l)) : Math.max(...ref.map(x => x.h));
+            const ext   = L ? Math.min(...rec.map(x => x.l)) : Math.max(...rec.map(x => x.h));
+            const depth   = Math.max(0, s * (level - ext)) / c.atr5;
+            const reclaim = s * (c.last - level) / c.atr5;
+            const struct  = ramp(depth, 0.05, 0.3) * ramp(reclaim, 0, 0.4);
+            const stop = L ? ext * (1 - c.buffer / 100) : ext * (1 + c.buffer / 100);
+            return { entry: c.last, stop, levelRef: level, struct,
+                     meta: { depthAtr: +depth.toFixed(2), reclaimAtr: +reclaim.toFixed(2) } };
+          }
+          function stratPullback(s, c) {
+            const L = s > 0, b = c.b5.slice(-60), n = b.length;
+            let i1 = 0, i2 = 0;
+            if (L) {
+              for (let i = 1; i < n; i++) if (b[i].l < b[i1].l) i1 = i;
+              i2 = i1;
+              for (let i = i1 + 1; i < n; i++) if (b[i].h > b[i2].h) i2 = i;
+            } else {
+              for (let i = 1; i < n; i++) if (b[i].h > b[i1].h) i1 = i;
+              i2 = i1;
+              for (let i = i1 + 1; i < n; i++) if (b[i].l < b[i2].l) i2 = i;
             }
+            const p1 = L ? b[i1].l : b[i1].h, p2 = L ? b[i2].h : b[i2].l;
+            const span = Math.abs(p2 - p1);
+            const valid = i2 > i1 && span > 0;
+            const pb = b.slice(i2 + 1);
+            const pbExt = pb.length
+              ? (L ? Math.min(...pb.map(x => x.l)) : Math.max(...pb.map(x => x.h)))
+              : (L ? b[i2].l : b[i2].h);
+            const retr = valid ? (L ? (p2 - c.last) / span : (c.last - p2) / span) : 1;
+            const retrF = Math.min(ramp(retr, 0.1, 0.3), ramp(retr, 0.8, 0.618));  // 0.3–0.62 sweet spot
+            const impV = avg(b.slice(i1, i2 + 1).map(x => x.v));
+            const pbV  = avg(pb.map(x => x.v));
+            const volF = pb.length && impV > 0 ? ramp(pbV / impV, 1.0, 0.5) : 0;
+            const struct = valid ? 0.7 * retrF + 0.3 * volF : 0;
+            const stop = L ? pbExt * (1 - c.buffer / 100) : pbExt * (1 + c.buffer / 100);
+            return { entry: c.last, stop, levelRef: c.ema5_20, struct,
+                     meta: { retr: +retr.toFixed(3), volRatio: impV > 0 ? +(pbV / impV).toFixed(2) : null } };
+          }
+          function stratCompression(s, c) {
+            const L = s > 0, box = c.b5.slice(-20);
+            const hi = Math.max(...box.map(x => x.h)), lo = Math.min(...box.map(x => x.l));
+            const height = hi - lo, mid = (hi + lo) / 2;
+            const edge = L ? hi : lo;
+            const touches = box.filter(x => L ? x.h >= hi - 0.15 * height : x.l <= lo + 0.15 * height).length;
+            const compF  = ramp(c.compRatio, 1.0, 0.6);
+            const touchF = ramp(touches, 2, 4);
+            const sizeF  = ramp(height / c.atr5, 0.8, 2.0);      // boxes narrower than noise score low
+            const struct = (0.5 * compF + 0.5 * touchF) * sizeF;
+            const entry = edge + s * 0.1 * c.atr5;                 // stop-entry above/below the box edge
+            const stop = L ? mid * (1 - c.buffer / 100) : mid * (1 + c.buffer / 100);
+            return { entry, stop, levelRef: edge, struct,
+                     meta: { compRatio: +c.compRatio.toFixed(2), touches, heightAtr: +(height / c.atr5).toFixed(2) } };
+          }
+          function stratRetest(s, c) {
+            const L = s > 0, win = c.b5.slice(-60), n = win.length;
+            const older = win.slice(0, n - 12);
+            const piv = pivots(older, 2, L);
+            let level;
+            if (piv.length) level = L ? Math.max(...piv.map(p => p.p)) : Math.min(...piv.map(p => p.p));
+            else level = L ? Math.max(...older.map(x => x.h)) : Math.min(...older.map(x => x.l));
+            let bi = -1;
+            for (let i = 0; i < n; i++) {
+              if (L ? win[i].c > level + 0.1 * c.atr5 : win[i].c < level - 0.1 * c.atr5) { bi = i; break; }
+            }
+            const brk = bi >= 0;
+            const after = brk ? win.slice(bi + 1) : [];
+            const peak = brk ? (L ? Math.max(...win.slice(bi).map(x => x.h)) : Math.min(...win.slice(bi).map(x => x.l))) : level;
+            const strength = s * (peak - level) / c.atr5;
+            const brkV = brk ? win[bi].v : 0;
+            const volRatio = brk && brkV > 0 && after.length ? avg(after.map(x => x.v)) / brkV : 1;
+            const retestExt = after.length
+              ? (L ? Math.min(...after.map(x => x.l)) : Math.max(...after.map(x => x.h)))
+              : c.last;
+            const sideDepth = s * (retestExt - level) / c.atr5;     // negative = retest failed through level
+            const sd = s * (c.last - level) / c.atr5;
+            const brkF  = brk ? ramp(strength, 0.2, 1.0) : 0;
+            const nearF = Math.min(ramp(sd, -0.1, 0.2), ramp(sd, 1.5, 0.4));
+            const volF  = ramp(volRatio, 1.2, 0.6);
+            const keepF = ramp(sideDepth, -1.0, 0.0);
+            const struct = brkF * (0.5 * nearF + 0.3 * volF + 0.2 * keepF);
+            const entry = level + s * 0.05 * c.atr5;
+            const base = L ? Math.min(retestExt, level - 0.3 * c.atr5) : Math.max(retestExt, level + 0.3 * c.atr5);
+            const stop = L ? base * (1 - c.buffer / 100) : base * (1 + c.buffer / 100);
+            return { entry, stop, levelRef: level, struct,
+                     meta: { brk, strengthAtr: +strength.toFixed(2), volRatio: +volRatio.toFixed(2) } };
+          }
+          const STRATS = { sweep: stratSweep, pullback: stratPullback, compression: stratCompression, retest: stratRetest };
+
+          /* ═════════════ SIDE FEATURES (liquidity, flow, absorption, market) ═════════════ */
+          function sideFeats(s, c) {
+            const L = s > 0;
+            // Liquidity: sweep of older range + volume spike on the sweep
+            const past = c.b5.slice(-32, -12), recent = c.b5.slice(-12);
+            const lvl = L ? Math.min(...past.map(b => b.l)) : Math.max(...past.map(b => b.h));
+            const ext = L ? Math.min(...recent.map(b => b.l)) : Math.max(...recent.map(b => b.h));
+            const depth = Math.max(0, s * (lvl - ext)) / c.atr5;
+            const reclaim = s * (c.last - lvl) / c.atr5;
+            const sweepF = ramp(depth, 0.05, 0.3) * ramp(reclaim, 0, 0.4);
+            const liq = 0.6 * sweepF + 0.4 * ramp(c.spikeRatio, 1.2, 2.5);
+
+            // Flow: side-adjusted imbalance over available windows + consistency + large trades
+            const av = WIN.filter(w => c.wins[w]);
+            let flow = 0, sideImb = 0;
+            if (av.length) {
+              const ws = sum(av.map(w => WIN_W[w]));
+              sideImb = sum(av.map(w => WIN_W[w] * s * c.wins[w].imb)) / ws;
+              const cons = av.filter(w => s * c.wins[w].imb > 0.05).length / av.length;
+              const fImb = 0.7 * ramp(sideImb, 0, 0.4) + 0.3 * ramp(s * c.largeImb, 0, 0.4);
+              flow = 0.6 * fImb + 0.4 * cons;
+            }
+            // Acceleration: missing data gives 0 points (never artificial points)
+            const a30 = c.wins[30], a180 = c.wins[180];
+            const accelV = a30 && a180 ? s * (a30.imb - a180.imb) : null;
+            const accel = accelV === null ? 0 : ramp(accelV, 0, 0.4);
+
+            // Absorption: opposing aggression vs price displacement, book replenishment, CVD divergence
+            const w60 = c.wins[60];
+            let absF = 0;
+            if (w60) {
+              const tot = w60.bn + w60.sn;
+              const oppFrac = tot > 0 ? (L ? w60.sn : w60.bn) / tot : 0;
+              const move = (c.last - w60.p0) / w60.p0 * 100;
+              absF = ramp(oppFrac, 0.5, 0.7) * ramp(Math.max(0, -s * move) / c.atr1Pct, 1.0, 0.0);
+            }
+            const bookF = ramp(L ? c.bidN / c.askN : c.askN / c.bidN, 0.9, 1.3);
+            const w300 = c.wins[300];
+            const divF = w300 && s * (c.last - w300.p0) < 0 && s * w300.imb > 0.05 ? 1 : 0;
+            const absorb = 0.5 * absF + 0.3 * bookF + 0.2 * divF;
+
+            // Market context (neutral 0.5 when BTC data missing)
+            let market = 0.5;
+            const btc = c.mkt.btc;
+            if (btc) {
+              const f1 = ramp(s * btc.m15, -0.4, 0.3);
+              const f2 = ramp(s * btc.m5, -0.25, 0.15);
+              const f3 = ramp(L ? c.mkt.breadth : 1 - c.mkt.breadth, 0.4, 0.7);
+              const f4 = ramp(s * (c.symM30 - btc.m30), -0.3, 0.6);
+              const f5 = ramp(btc.atr5Pct, 0.8, 0.3);
+              market = (1.5 * f1 + f2 + f3 + f4 + 0.5 * f5) / 5;
+            }
+            return { liq, flow, accel, accelV, absorb, market, sideImb, sweepF, divF };
           }
 
-          async function main() {
-            const binanceUniverse = await getBinanceUsdtUniverse();
-            const bybitTickers = await getBybitLinearTickers();
+          /* ═════════════ CANDIDATE BUILD (scoring) ═════════════ */
+          function buildCand(s, name, c, sf, histFn, bump) {
+            const L = s > 0;
+            const g = STRATS[name](s, c);
+            const entry = g.entry, stop = g.stop;
+            if (!(L ? stop < entry : stop > entry)) { bump(`${name}:invalid_geometry`); return null; }
+            const riskAbs = Math.abs(entry - stop);
+            const riskPct = riskAbs / entry * 100;
+            if (!(riskPct > 0)) { bump(`${name}:zero_risk`); return null; }
+            const mode = (L ? entry > c.last : entry < c.last) ? 'stop' : 'limit';
+            const tp = L ? entry + C.rr * riskAbs : entry - C.rr * riskAbs;
+            const rewardPct = C.rr * riskPct;
+            const lifeMin = C.life[name];
+            const dir = L ? 'long' : 'short';
 
-            const sharedTickers = bybitTickers.filter(t => {
-              return t.symbol.endsWith('USDT') &&
-                     t.status === 'Trading' &&
-                     binanceUniverse.has(t.symbol);
-            });
+            const frac = {};
+            // HTF alignment: weight depends on strategy (reversals tolerate opposing HTF more)
+            const htfAlign = 0.6 * s * c.t1h + 0.4 * s * c.t15;
+            frac.htf = clamp(0.5 + 0.5 * HTF_W[name] * htfAlign, 0, 1);
+            frac.structure = g.struct;
+            frac.liquidity = sf.liq;
 
-            console.log(`[gha] ✅ Shared universe (Binance ∩ Bybit): ${sharedTickers.length} active USDT perpetuals.`);
-
-            sharedTickers.sort((a, b) => parseFloat(b.turnover24h || 0) - parseFloat(a.turnover24h || 0));
-            const topLiquid = sharedTickers.slice(0, 100);
-
-            console.log(`[gha] 🔍 Evaluating 2h high/low range to extract TOP 20 qualified coins...`);
-            const candidatesWithRange = [];
-
-            for (const item of topLiquid) {
-              const rangeInfo = await getBybit2hRange(item.symbol);
-              if (rangeInfo && rangeInfo.rangePct >= MIN_2H_RANGE_PCT) {
-                candidatesWithRange.push({
-                  symbol: item.symbol,
-                  range2h: rangeInfo.rangePct,
-                  lastClose: rangeInfo.lastClose,
-                  turnover24h: parseFloat(item.turnover24h || 0),
-                  lastPrice: parseFloat(item.lastPrice || rangeInfo.lastClose)
-                });
-              }
-              if (candidatesWithRange.length >= 20) break;
+            // Target feasibility (15): room before nearest opposing structure + reach vs expected move
+            const levels = L ? c.levelsHi : c.levelsLo;
+            let near = null;
+            for (const p of levels) {
+              if (L ? p <= entry : p >= entry) continue;
+              if (near === null || Math.abs(p - entry) < Math.abs(near - entry)) near = p;
             }
+            const roomR = near === null ? 6 : Math.abs(near - entry) / riskAbs;
+            const roomPts = interp(roomR, ROOM_PTS) / 15;
+            const expMovePct = c.atr5Pct * Math.sqrt(lifeMin / 5);
+            const reachF = ramp(rewardPct / expMovePct, 2.5, 1.0);
+            frac.room = 0.7 * roomPts + 0.3 * reachF;
 
-            console.log(`[gha] ✅ Extracted TOP ${candidatesWithRange.length} shared coins with 2h range >= ${MIN_2H_RANGE_PCT}%.`);
+            // Entry quality (10): proximity to invalidation(3), level quality(2), rejection(2), micro shift(2), anti-chase(1)
+            const proxF = ramp(riskAbs / c.atr5, 4, 1.2);
+            const offF  = ramp(Math.abs(entry - g.levelRef) / c.atr5, 1.5, 0.2);
+            const rejF  = ramp(L ? c.wickL : c.wickS, 0.2, 0.6);
+            const cnt   = c.b1.slice(-4).filter((b, i, arr) => i > 0 && s * (b.c - arr[i - 1].c) > 0).length;
+            const micro = 0.5 * ramp(cnt, 1, 3) + 0.5 * (s * (c.last - c.ema1_9) > 0 ? 1 : 0);
+            const chaseAtr = s * (c.last - c.b1[c.b1.length - 4].c) / c.atr1;
+            const avoidF = ramp(chaseAtr, 2.5, 0.5);
+            frac.entry = (3 * proxF + 2 * offF + 2 * rejF + 2 * micro + 1 * avoidF) / 10;
 
-            if (candidatesWithRange.length === 0) {
-              console.log("[gha] 🛑 No coins met 2h range >= 2%. Triggering immediate run_X re-dispatch...");
-              await triggerNewRunX();
-              process.exit(0);
-            }
+            frac.flow = sf.flow;
+            frac.accel = sf.accel;
+            frac.absorb = sf.absorb;
+            frac.volume = ramp(c.vol5Ratio, 0.8, 1.8);
+            frac.vol = 0.5 * ramp(c.compRatio, 1.0, 0.6) + 0.5 * ramp(c.atr5Pct, 1.5, 0.6);
+            frac.market = sf.market;
 
-            console.log(`[gha] 🔍 Checking TOP ${candidatesWithRange.length} candidate coins for 5M buyer incline & price proximity...`);
-            const scoredCandidates = [];
+            // Execution (5): spread, depth, turnover, and cost drag relative to risk
+            const costR = C.costPctRT / riskPct;
+            const exec = 0.35 * ramp(c.spreadPct, 0.2, 0.03)
+                       + 0.25 * ramp(Math.log10(Math.max(c.depthUsd, 1)), 4, 6)
+                       + 0.20 * ramp(Math.log10(Math.max(c.turnover, 1)), 6.3, 8.3)
+                       + 0.20 * ramp(costR, 0.5, 0.1);
+            frac.exec = exec;
 
-            for (const cand of candidatesWithRange) {
-              const tradeStats = await getBybit5mTradesAndBuyerIncline(cand.symbol);
-              if (!tradeStats) continue;
+            const parts = {};
+            let tech = 0;
+            for (const k of Object.keys(W)) { parts[k] = +(frac[k] * W[k]).toFixed(2); tech += frac[k] * W[k]; }
 
-              const isBuyerIncline = tradeStats.overallBuyIncline > 50.0;
-              let buyerMultiplier = 1.0;
-              let buyerBonus = 0;
+            // Layer 2: smoothed historical performance of same strategy|side (shrinks to neutral)
+            const h = histFn(`${name}|${dir}`);
+            const histScore = 50 + 50 * clamp((h.sumR / (h.n + C.priorK)) / 0.5, -1, 1);
 
-              if (isBuyerIncline) {
-                const excess = (tradeStats.overallBuyIncline - 50.0) / 100.0;
-                buyerMultiplier = 1.0 + (excess * 2.0); // e.g. 65% buy => 1.0 + 0.30 = 1.30x
-                buyerBonus = (tradeStats.overallBuyIncline - 50.0) * 0.50;
-              } else {
-                buyerMultiplier = 0.85; // discount if sell-heavy
-              }
+            // Layer 3: reliability of data, tape, execution and fill history
+            const tapeQ = 0.4 * ramp(c.tape.count, 100, 600) + 0.4 * ramp(c.tape.spanSec, 60, 290)
+                        + 0.2 * (1 - ramp(c.tape.cluster, 0.10, 0.35));
+            const flowAvail = WIN.filter(w => c.wins[w]).length / WIN.length;
+            const dataQ = clamp((c.mkt.btc ? 0.5 : 0.2) + 0.3 * flowAvail
+                        + 0.2 * (c.book.bids.length >= 10 && c.book.asks.length >= 10 ? 1 : 0.5), 0, 1);
+            const binQ = c.binanceListed === null ? 0.5 : (c.binanceListed ? 1 : 0);
+            const execQ = 0.85 * exec + 0.15 * binQ;
+            const fillP = (h.fills + 0.6 * 10) / (h.total + 10);
+            const rel = 100 * (0.35 * tapeQ + 0.2 * dataQ + 0.25 * execQ + 0.2 * fillP);
 
-              const combinedScore = (tradeStats.proximityPct * buyerMultiplier) + buyerBonus + (cand.range2h * 0.01);
-
-              scoredCandidates.push({
-                symbol: cand.symbol,
-                direction: 'LONG',
-                combinedScore: Math.round(combinedScore * 100) / 100,
-                proximityPct: Math.round(tradeStats.proximityPct * 10) / 10,
-                clusterRatio: Math.round(tradeStats.clusterRatio * 10) / 10,
-                overallBuyIncline: Math.round(tradeStats.overallBuyIncline * 10) / 10,
-                buyerMultiplier: Math.round(buyerMultiplier * 100) / 100,
-                isBuyerIncline,
-                maxSamePriceCount: tradeStats.maxSamePriceCount,
-                totalTrades5m: tradeStats.totalTrades5m,
-                dominantPrice: tradeStats.dominantPrice,
-                lastPrice: cand.lastPrice,
-                range2h: Math.round(cand.range2h * 100) / 100
-              });
-            }
-
-            scoredCandidates.sort((a, b) => b.combinedScore - a.combinedScore);
-
-            console.log(`[gha] 🏆 Evaluated Top Candidates (Ranked by Proximity + Buyer Incline):`);
-            scoredCandidates.forEach((c, idx) => {
-              const inclineBadge = c.isBuyerIncline
-                ? `🔥 BUY INCLINE: ${c.overallBuyIncline}% (x${c.buyerMultiplier})`
-                : `❄️ Sell Heavy: ${c.overallBuyIncline}%`;
-              console.log(`[gha]    ${idx + 1}. ${c.symbol} | ${c.direction} | ClusterRatio: ${c.clusterRatio}% | Proximity: ${c.proximityPct}% | ${inclineBadge} | 2hRange: ${c.range2h}% | Score: ${c.combinedScore}`);
-            });
-
-            // HARD THRESHOLD: MUST BE >= 50
-            const qualifiedAbove50 = scoredCandidates.filter(c => c.combinedScore >= MIN_SCORE_THRESHOLD);
-
-            if (qualifiedAbove50.length === 0) {
-              const bestScore = scoredCandidates.length > 0 ? scoredCandidates[0].combinedScore : 0;
-              console.log(`[gha] 🛑 [THRESHOLD NOT MET] Best score was ${bestScore}, which is below ${MIN_SCORE_THRESHOLD}.`);
-              console.log(`[gha] 🚫 SENDING NOTHING TO WORKER.`);
-              await triggerNewRunX();
-              process.exit(0);
-            }
-
-            console.log(`[gha] 🎯 [QUALIFIED] Found ${qualifiedAbove50.length} candidate(s) with Score >= ${MIN_SCORE_THRESHOLD}!`);
-            const topPicks = qualifiedAbove50.slice(0, TOP_N);
-
-            const ideas = [];
-            for (const pick of topPicks) {
-              const entryMid = pick.dominantPrice > 0 ? pick.dominantPrice : pick.lastPrice;
-              const tpF = 0.015;
-              const slF = 0.010;
-              const tpAbs = entryMid * (1 + tpF);
-              const slAbs = entryMid * (1 - slF);
-
-              ideas.push({
-                id: `idea-${pick.symbol.toLowerCase()}-long-${Date.now()}`,
-                symbol: pick.symbol,
-                side: "long",
-                entry_mid: entryMid,
-                entry_limit: entryMid,
-                tp_abs: tpAbs,
-                sl_abs: slAbs,
-                confidence: Math.min(0.99, pick.combinedScore / 100),
-                source: "5M_BUYER_INCLINE_PROXIMITY_LONG_ONLY",
-                time: new Date().toISOString(),
-                meta: {
-                  combinedScore: pick.combinedScore,
-                  proximityPct: pick.proximityPct,
-                  clusterRatio: pick.clusterRatio,
-                  overallBuyIncline: pick.overallBuyIncline,
-                  dominantPrice: pick.dominantPrice,
-                  samePriceTradesCount: pick.maxSamePriceCount,
-                  totalTrades5m: pick.totalTrades5m,
-                  range2h: pick.range2h
-                }
-              });
-            }
-
-            console.log(`[gha] 📦 Pushing ${ideas.length} strictly LONG ideas to Worker: ${WORKER_URL}...`);
-            const pushRes = await fetchJson(WORKER_URL, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(WORKER_PUSH_SECRET ? { 'X-Worker-Secret': WORKER_PUSH_SECRET } : {})
-              },
-              body: { ideas }
-            });
-
-            console.log(`[gha] 📥 Worker Response Status: ${pushRes.status}`);
-            console.log(`[gha] 📥 Worker Response Body: ${pushRes.raw}`);
-            console.log(`[gha] 🚀 Ideas push completed successfully.`);
+            const final = 0.60 * tech + 0.25 * histScore + 0.15 * rel;
+            return { symbol: c.sym, strategy: name, dir: s, side: dir, entry, stop, tp, mode,
+                     riskPct, rewardPct, roomR: +roomR.toFixed(2), lifeMin,
+                     tech, histScore, rel, final, parts, frac, meta: g.meta };
           }
 
-          main().catch(err => {
-            console.error(`[gha] ❌ Fatal Error:`, err);
-            process.exit(1);
-          });
-          NODE_SCRIPT
+          function analyze(d, mkt, histFn, now, bump) {
+            const { sym, b1, b5, b15, b60, tape, book, turnover } = d;
+            const last = tape.lastPrice, N = b5.length;
+            const atr1 = atr(b1), atr5 = atr(b5), atr15 = atr(b15), atr60 = atr(b60);
+            if (!(atr1 > 0 && atr5 > 0 && atr15 > 0 && atr60 > 0)) { bump('no_volatility'); return []; }
+            const bestBid = book.bids[0].p, bestAsk = book.asks[0].p, mid = (bestBid + bestAsk) / 2;
+            const notional = arr => sum(arr.map(x => x.p * x.q));
+            const lb = b5[N - 1], rng = lb.h - lb.l;
+            const trA = trs(b5.slice(-41));
+            const priorTR = avg(trA.slice(0, -8));
+            const c5 = b5.map(x => x.c);
 
-          if [ $? -eq 0 ]; then
-            exit 0
-          fi
+            const c = {
+              sym, last, mkt, tape, book, turnover, b1, b5,
+              atr1, atr5,
+              atr1Pct: atr1 / last * 100,
+              atr5Pct: atr5 / last * 100,
+              spreadPct: (bestAsk - bestBid) / mid * 100,
+              depthUsd: notional(book.bids.slice(0, 10)) + notional(book.asks.slice(0, 10)),
+              bidN: notional(book.bids.slice(0, 20)),
+              askN: notional(book
