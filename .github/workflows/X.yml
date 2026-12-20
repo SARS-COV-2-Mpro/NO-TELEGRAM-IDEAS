@@ -1,8 +1,6 @@
 name: Ideas Pusher V4 (Adaptive Multi-Strategy · Scored Rank · RR 4:1)
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       resume_ack:
