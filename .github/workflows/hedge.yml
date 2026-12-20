@@ -1,0 +1,686 @@
+name: Ideas Pusher v3 (Hedged Long+Short · Scored Reversal Bracket · RR 3:1)
+on:
+  repository_dispatch:
+    types: [run_X]
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: ideas-reversal-hedge-v3
+  cancel-in-progress: false
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
+      PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+      WORKER_PUSH_URL_V2: ${{ secrets.WORKER_PUSH_URL_V2 }}
+      GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+      GIST_ID: ${{ secrets.GIST_ID }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      TOP_N: ${{ vars.TOP_N }}
+      NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
+      BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
+      BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
+      MIN_SCORE_THRESHOLD: "65"
+      RR_TARGET: "3"
+      MIN_TRADES_3M: "25"
+      MAX_OPEN_SIGNALS: "6"
+      KILL_SWITCH_ENABLED: "true"
+      NO_SIGNAL_DELAY_MS: "300000"
+    steps:
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run pusher
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${WORKER_PUSH_URL:-}" || -z "${PUSH_TOKEN:-}" ]]; then
+            echo "[gha] Missing WORKER_PUSH_URL or PUSH_TOKEN"
+            exit 1
+          fi
+          set +e
+          node - <<'NODE'
+          (async () => {
+          'use strict';
+          const crypto = require('crypto');
+          /* ───────────────────────── ENV / CONFIG ───────────────────────── */
+          const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
+          const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
+          const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
+          const UA            = 'gh-actions-sniper/3.0.0-hedged';
+          const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
+          const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
+          const PUSH_URL      = env('WORKER_PUSH_URL', '');
+          const PUSH_TOKEN    = env('PUSH_TOKEN', '');
+          const PUSH_URL_V2   = env('WORKER_PUSH_URL_V2', '');
+          const GIST_TOKEN    = env('GIST_TOKEN', '');
+          const GIST_ID       = env('GIST_ID', '');
+          const GH_TOKEN      = env('GITHUB_TOKEN', '');
+          const GH_REPO       = env('GITHUB_REPOSITORY', '');
+          const TOP_N         = num('TOP_N', 1);             // Number of hedged pairs (symbols)
+          const NOTIONAL      = num('NOTIONAL_USD', 300);
+          const C = {
+            universeSize:       num('UNIVERSE_SIZE', 60),
+            minTurnover:        num('MIN_TURNOVER_24H', 2000000),
+            binanceCheck:       flag('BINANCE_CROSSCHECK', true),
+            // Structure (1-min bars)
+            preBars:            num('PRE_BARS', 45),
+            stabBars:           num('STAB_BARS', 5),
+            minImpulseFloorPct: num('MIN_IMPULSE_FLOOR_PCT', 0.3),
+            // Tape data quality
+            minTrades3m:        num('MIN_TRADES_3M', 25),
+            maxTapeAgeSec:      num('MAX_TAPE_AGE_SEC', 30),
+            minTapeSpanSec:     num('MIN_TAPE_SPAN_SEC', 45),
+            tiltWindowSec:      num('TILT_WINDOW_SEC', 180),
+            accelWindowSec:     num('ACCEL_WINDOW_SEC', 60),
+            // Risk feasibility
+            rrTarget:           num('RR_TARGET', 3),
+            minRiskPct:         num('MIN_RISK_PCT', 0.30),
+            maxRiskPct:         num('MAX_RISK_PCT', 2.0),
+            costPct:            num('COST_PCT', 0.12),
+            stopAtrBuffer:      num('STOP_ATR_BUFFER', 0.3),
+            ttlMin:             num('SIGNAL_TTL_MIN', 30),
+            // Score
+            minScore:           num('MIN_SCORE_THRESHOLD', 65),
+            tiltRampLo:         num('TILT_RAMP_LO', 48),
+            tiltFullLo:         num('TILT_FULL_LO', 53),
+            tiltFullHi:         num('TILT_FULL_HI', 57),
+            tiltZeroHi:         num('TILT_ZERO_HI', 65),
+            cooldownMin:        num('COOLDOWN_MIN', 25),
+            maxOpen:            num('MAX_OPEN_SIGNALS', 6), // 6 legs = 3 hedged pairs
+            killEnabled:        flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:      num('KILL_MIN_SAMPLE', 30),
+            noSignalDelayMs:    num('NO_SIGNAL_DELAY_MS', 300000),
+          };
+          const W = { impulse: 10, hold: 10, tight: 10, compression: 8, location: 10, proximity: 10,
+                      tilt: 18, accel: 12, absorption: 5, room: 4, tape: 3 };
+          /* ───────────────────────── HELPERS ───────────────────────── */
+          const log   = (...a) => console.log('[gha]', ...a);
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+          const ramp  = (x, a, b) => clamp((x - a) / (b - a), 0, 1);
+          const avg   = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+          const bucketLabel = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
+          async function fetchT(url, opts = {}, ms = 9000) {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), ms);
+            try {
+              return await fetch(url, { ...opts, signal: ac.signal,
+                headers: { 'User-Agent': UA, ...(opts.headers || {}) } });
+            } finally { clearTimeout(timer); }
+          }
+          async function bybit(path) {
+            for (const base of [BYBIT_PROXY, 'https://api.bybit.com'].filter(Boolean)) {
+              try {
+                const r = await fetchT(`${base}${path}`);
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (j?.retCode === 0) return j.result;
+              } catch {}
+            }
+            return null;
+          }
+          async function binanceSymbols() {
+            for (const base of [BINANCE_PROXY, 'https://fapi.binance.com'].filter(Boolean)) {
+              try {
+                const r = await fetchT(`${base}/fapi/v1/exchangeInfo`);
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (Array.isArray(j?.symbols)) {
+                  const set = new Set(j.symbols
+                    .filter(s => s.quoteAsset === 'USDT' && s.status === 'TRADING')
+                    .map(s => s.symbol));
+                  if (set.size > 0) return set;
+                }
+              } catch {}
+            }
+            return null;
+          }
+          function toBars(list) {
+            return list
+              .map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }))
+              .filter(b => b.h > 0 && b.l > 0)
+              .reverse();
+          }
+          async function klines1m(symbol, limit = 200) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&limit=${limit}`);
+            return Array.isArray(r?.list) ? toBars(r.list) : null;
+          }
+          async function klinesFrom(symbol, startMs) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&start=${startMs}&limit=1000`);
+            return Array.isArray(r?.list) ? toBars(r.list) : null;
+          }
+          const trueRanges = bars => bars.slice(1).map((b, i) => {
+            const pc = bars[i].c;
+            return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
+          });
+          /* ───────── PHASE 1: structure ───────── */
+          function detectSetup(bars, side) {
+            const S = C.stabBars, P = C.preBars, N = bars.length;
+            if (N < P + S + 5) return null;
+            const pre  = bars.slice(N - S - P, N - S);
+            const stab = bars.slice(N - S);
+            const last = bars[N - 1];
+            let hi, lo, hiI, loI;
+            if (side === 'long') {
+              hi = -Infinity; hiI = -1;
+              pre.forEach((b, i) => { if (b.h > hi) { hi = b.h; hiI = i; } });
+              lo = Infinity; loI = -1;
+              for (let i = hiI; i < pre.length; i++) if (pre[i].l < lo) { lo = pre[i].l; loI = i; }
+              if (loI <= hiI) return null;
+            } else {
+              lo = Infinity; loI = -1;
+              pre.forEach((b, i) => { if (b.l < lo) { lo = b.l; loI = i; } });
+              hi = -Infinity; hiI = -1;
+              for (let i = loI; i < pre.length; i++) if (pre[i].h > hi) { hi = pre[i].h; hiI = i; }
+              if (hiI <= loI) return null;
+            }
+            const impulsePct = side === 'long' ? ((hi - lo) / hi) * 100 : ((hi - lo) / lo) * 100;
+            if (!(impulsePct >= C.minImpulseFloorPct)) return null;
+            const atrPct = (avg(trueRanges(bars.slice(-30))) / last.c) * 100;
+            if (!(atrPct > 0)) return null;
+            const stabHi = Math.max(...stab.map(b => b.h));
+            const stabLo = Math.min(...stab.map(b => b.l));
+            if (side === 'long'  && stabLo <= lo) return null;
+            if (side === 'short' && stabHi >= hi) return null;
+            const impulseAtr   = impulsePct / atrPct;
+            const stabRangePct = ((stabHi - stabLo) / stabLo) * 100;
+            const stabRangeAtr = stabRangePct / atrPct;
+            const holdPct      = side === 'long' ? ((stabLo - lo) / lo) * 100 : ((hi - stabHi) / hi) * 100;
+            const holdAtr      = holdPct / atrPct;
+            const compression  = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
+            const span         = hi - lo;
+            const retrace      = side === 'long' ? (last.c - lo) / span : (hi - last.c) / span;
+            return { side, hi, lo, stabHi, stabLo, impulsePct, atrPct,
+                     impulseAtr, stabRangeAtr, holdAtr, compression, retrace };
+          }
+          /* ───────── PHASE 2: trade tape ───────── */
+          function inclineOf(trades) {
+            let bv = 0, sv = 0, bc = 0, sc = 0;
+            for (const t of trades) {
+              const notional = t.p * t.q;
+              if (t.buy) { bv += notional; bc++; } else { sv += notional; sc++; }
+            }
+            const vr = bv + sv > 0 ? bv / (bv + sv) : 0.5;
+            const cr = bc + sc > 0 ? bc / (bc + sc) : 0.5;
+            return { incl: (vr * 0.6 + cr * 0.4) * 100, n: trades.length };
+          }
+          async function tapeFlow(symbol, now) {
+            const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
+            if (!Array.isArray(r?.list) || r.list.length === 0) return { reject: 'no_tape' };
+            const trades = r.list
+              .map(t => ({ p: +t.price, q: +t.size || 0, buy: String(t.side).toLowerCase() === 'buy', t: +t.time }))
+              .filter(t => t.p > 0 && t.t > 0);
+            if (trades.length < C.minTrades3m) return { reject: 'few_trades' };
+            const newest = trades.reduce((a, b) => (b.t > a.t ? b : a));
+            if (now - newest.t > C.maxTapeAgeSec * 1000) return { reject: 'stale_tape' };
+            const oldestT = Math.min(...trades.map(t => t.t));
+            const spanSec = (now - oldestT) / 1000;
+            if (spanSec < C.minTapeSpanSec) return { reject: 'short_tape' };
+            const windowSec  = Math.min(C.tiltWindowSec, spanSec);
+            const accelSec   = Math.min(C.accelWindowSec, windowSec / 3);
+            const win        = trades.filter(t => t.t >= now - windowSec * 1000);
+            if (win.length < 10) return { reject: 'few_window_trades' };
+            const accelStart = now - accelSec * 1000;
+            const tilt  = inclineOf(win);
+            const accel = inclineOf(win.filter(t => t.t >= accelStart));
+            const prior = inclineOf(win.filter(t => t.t < accelStart));
+            const cl = new Map();
+            for (const t of win) cl.set(t.p, (cl.get(t.p) || 0) + 1);
+            let domCount = 0;
+            for (const v of cl.values()) if (v > domCount) domCount = v;
+            return {
+              lastPrice:    newest.p,
+              tiltIncl:     tilt.incl,
+              accelDelta:   accel.n >= 5 && prior.n >= 5 ? accel.incl - prior.incl : 0,
+              clusterRatio: domCount / win.length,
+              tradesWin:    win.length,
+              spanSec:      +spanSec.toFixed(0),
+            };
+          }
+          /* ───────── PHASE 3: score primary directional bias ───────── */
+          function evaluate(setup, tape) {
+            const L         = setup.side === 'long';
+            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;
+            const accelSide = L ? tape.accelDelta : -tape.accelDelta;
+            const entry     = tape.lastPrice;
+            if (L ? entry < setup.stabLo : entry > setup.stabHi) return { reject: 'hold_broken' };
+            const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
+            const stop    = L ? setup.stabLo * (1 - buffer) : setup.stabHi * (1 + buffer);
+            if (!(L ? entry > stop : entry < stop)) return { reject: 'invalid_stop' };
+            const riskAbs = Math.abs(entry - stop);
+            const riskPct = (riskAbs / entry) * 100;
+            const minRisk = Math.max(C.minRiskPct, C.costPct * 2.5);
+            if (riskPct < minRisk || riskPct > C.maxRiskPct) return { reject: 'risk_range' };
+            const rewardPct = riskPct * C.rrTarget;
+            const tp        = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
+            const roomR     = L ? (setup.hi - entry) / riskAbs : (entry - setup.lo) / riskAbs;
+            const offAtr    = ((L ? entry - setup.stabLo : setup.stabHi - entry) / entry) * 100 / setup.atrPct;
+            const f = {
+              impulse:     ramp(setup.impulseAtr, 2, 6) * ramp(setup.impulseAtr, 20, 12),
+              hold:        ramp(setup.holdAtr, 0, 1.5),
+              tight:       ramp(setup.stabRangeAtr, 4, 1.5),
+              compression: ramp(setup.compression, 1.0, 0.5),
+              location:    setup.retrace < 0 ? 0 : ramp(setup.retrace, 0.618, 0),
+              proximity:   ramp(offAtr, 2.5, 0.5),
+              tilt:        Math.min(ramp(sideIncl, C.tiltRampLo, C.tiltFullLo),
+                                    ramp(sideIncl, C.tiltZeroHi, C.tiltFullHi)),
+              accel:       ramp(accelSide, -1, 3),
+              absorption:  ramp(tape.clusterRatio, 0, 0.10),
+              room:        ramp(roomR, 1, 4),
+              tape:        0.5 * ramp(tape.spanSec, C.minTapeSpanSec, 180) +
+                           0.5 * ramp(tape.tradesWin, C.minTrades3m, 150),
+            };
+            const parts = {};
+            let score = 0;
+            for (const k of Object.keys(W)) { parts[k] = f[k] * W[k]; score += parts[k]; }
+            return { symbol: setup.symbol, side: setup.side, setup, tape,
+                     entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score };
+          }
+          /* ───────── BUILD HEDGE PAIR (LONG + SHORT BRACKET) ───────── */
+          function buildHedgePair(primary) {
+            const setup   = primary.setup;
+            const entry   = primary.entry;
+            const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
+            const minRisk = Math.max(C.minRiskPct, C.costPct * 2.5);
+
+            // Long Leg (Stop below stabilization support)
+            const stopLong = setup.stabLo * (1 - buffer);
+            if (!(entry > stopLong)) return null;
+            const riskAbsLong = entry - stopLong;
+            const riskPctLong = (riskAbsLong / entry) * 100;
+            if (riskPctLong < minRisk || riskPctLong > C.maxRiskPct) return null;
+            const rewardPctLong = riskPctLong * C.rrTarget;
+            const tpLong = entry * (1 + rewardPctLong / 100);
+
+            // Short Leg (Stop above stabilization resistance)
+            const stopShort = setup.stabHi * (1 + buffer);
+            if (!(entry < stopShort)) return null;
+            const riskAbsShort = stopShort - entry;
+            const riskPctShort = (riskAbsShort / entry) * 100;
+            if (riskPctShort < minRisk || riskPctShort > C.maxRiskPct) return null;
+            const rewardPctShort = riskPctShort * C.rrTarget;
+            const tpShort = entry * (1 - rewardPctShort / 100);
+
+            const isLongPrimary = primary.side === 'long';
+            const longLeg = {
+              side: 'long',
+              entry,
+              stop: stopLong,
+              tp: tpLong,
+              riskPct: riskPctLong,
+              rewardPct: rewardPctLong,
+              role: isLongPrimary ? 'primary' : 'hedge',
+              isHedge: !isLongPrimary,
+              score: isLongPrimary ? primary.score : Math.max(45, +(100 - primary.score).toFixed(1)),
+            };
+            const shortLeg = {
+              side: 'short',
+              entry,
+              stop: stopShort,
+              tp: tpShort,
+              riskPct: riskPctShort,
+              rewardPct: rewardPctShort,
+              role: !isLongPrimary ? 'primary' : 'hedge',
+              isHedge: isLongPrimary,
+              score: !isLongPrimary ? primary.score : Math.max(45, +(100 - primary.score).toFixed(1)),
+            };
+
+            return { symbol: primary.symbol, primary, legs: [longLeg, shortLeg] };
+          }
+          /* ───────── STATE (Gist) ───────── */
+          async function loadState() {
+            if (!GIST_TOKEN || !GIST_ID) return { cooldown: {}, open: [], closed: [], persist: false };
+            try {
+              const r = await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' }
+              });
+              if (!r.ok) throw new Error(`gist GET ${r.status}`);
+              const g = await r.json();
+              const s = JSON.parse(g.files?.['state.json']?.content || '{}');
+              return { cooldown: s.cooldown || {}, open: s.open || [], closed: s.closed || [], persist: true };
+            } catch (e) {
+              log('⚠️ State load failed, running without persistence:', e?.message || e);
+              return { cooldown: {}, open: [], closed: [], persist: false };
+            }
+          }
+          async function saveState(st) {
+            if (!GIST_TOKEN || !GIST_ID || !st.persist) return;
+            const now = Date.now();
+            for (const k of Object.keys(st.cooldown)) if (now - st.cooldown[k] > 86400000) delete st.cooldown[k];
+            const body = { cooldown: st.cooldown, open: st.open, closed: st.closed.slice(-500) };
+            try {
+              await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, 'Content-Type': 'application/json',
+                           Accept: 'application/vnd.github+json' },
+                body: JSON.stringify({ files: { 'state.json': { content: JSON.stringify(body) } } })
+              }, 10000);
+            } catch (e) { log('⚠️ State save failed:', e?.message || e); }
+          }
+          function stats(closed) {
+            const n = closed.length;
+            const wins   = closed.filter(c => c.result === 'win').length;
+            const losses = closed.filter(c => c.result === 'loss').length;
+            const avgR   = n ? closed.reduce((a, c) => a + c.r, 0) / n : 0;
+            return { n, wins, losses, timeouts: n - wins - losses,
+                     wr: n ? (wins / n) * 100 : 0, avgR };
+          }
+          function bucketStats(closed) {
+            const m = {};
+            for (const c of closed) {
+              if (c.score == null) continue;
+              const k = bucketLabel(c.score);
+              m[k] = m[k] || { n: 0, w: 0, r: 0 };
+              m[k].n++; if (c.result === 'win') m[k].w++; m[k].r += c.r;
+            }
+            return Object.entries(m).map(([k, v]) =>
+              `${k}: n${v.n} WR ${(v.w / v.n * 100).toFixed(0)}% avgR ${(v.r / v.n).toFixed(2)}`);
+          }
+          /* ───────── RESOLVE OPEN SIGNALS (PER LEG) ───────── */
+          async function resolveOpen(st, now) {
+            const stillOpen = [];
+            for (const sig of st.open) {
+              const bars = await klinesFrom(sig.symbol_full, sig.opened_at);
+              if (!bars) { stillOpen.push(sig); continue; }
+              const L = sig.side === 'long';
+              const risk = Math.abs(sig.entry - sig.stop);
+              let out = null;
+              for (const b of bars) {
+                if (b.t + 60000 < sig.opened_at) continue;
+                if (b.t > sig.expires_at) break;
+                const hitStop = L ? b.l <= sig.stop : b.h >= sig.stop;
+                const hitTp   = L ? b.h >= sig.tp   : b.l <= sig.tp;
+                if (hitStop) { out = { result: 'loss', r: -1, exit: sig.stop, at: b.t }; break; }
+                if (hitTp)   { out = { result: 'win',  r: C.rrTarget, exit: sig.tp, at: b.t }; break; }
+              }
+              if (!out && now >= sig.expires_at) {
+                const exit = bars.filter(b => b.t >= sig.opened_at && b.t <= sig.expires_at).at(-1)?.c ?? sig.entry;
+                const r = (L ? exit - sig.entry : sig.entry - exit) / risk;
+                out = { result: 'timeout', r, exit, at: now };
+              }
+              if (out) st.closed.push({ id: sig.id, pair_id: sig.pair_id, symbol: sig.symbol_full, side: sig.side,
+                                        role: sig.role || 'single', score: sig.score ?? null, opened_at: sig.opened_at,
+                                        closed_at: out.at, ...out });
+              else stillOpen.push(sig);
+            }
+            st.open = stillOpen;
+          }
+          /* ───────── UNIVERSE ───────── */
+          async function fetchUniverse() {
+            const t = await bybit('/v5/market/tickers?category=linear');
+            if (!Array.isArray(t?.list)) return [];
+            const bin = C.binanceCheck ? await binanceSymbols() : null;
+            return t.list
+              .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
+              .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
+              .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
+              .sort((a, b) => b.turnover - a.turnover)
+              .slice(0, C.universeSize);
+          }
+          async function dispatchNextRun() {
+            const token = GIST_TOKEN || GH_TOKEN;
+            if (!GH_REPO || !token) return log('⚠️ Cannot dispatch next run: repo/token missing');
+            try {
+              const r = await fetchT(`https://api.github.com/repos/${GH_REPO}/dispatches`, {
+                method: 'POST',
+                headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
+                           'Content-Type': 'application/json' },
+                body: JSON.stringify({ event_type: 'run_X' })
+              }, 10000);
+              log(r.status === 204 ? '🚀 Next run_X dispatched.' : `⚠️ Dispatch status ${r.status}`);
+            } catch (e) { log('❌ Dispatch error:', e?.message || e); }
+          }
+          /* ───────── MAIN ───────── */
+          async function main() {
+            const now = Date.now();
+            const st  = await loadState();
+            await resolveOpen(st, now);
+            const live = stats(st.closed);
+            log(`📒 Live record: ${live.n} resolved legs | WR ${live.wr.toFixed(1)}% | ` +
+                `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open legs ${st.open.length}`);
+            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
+            if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
+              log(`🧯 KILL SWITCH: ${live.n} resolved legs, negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
+              await saveState(st);
+              return 'killed';
+            }
+            const universe = await fetchUniverse();
+            const openSyms = new Set(st.open.map(o => o.symbol_full));
+            const cdMs = C.cooldownMin * 60000;
+            const cands = universe.filter(c => !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
+            log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+
+            // Pass 1: structure (both directions)
+            const setups = [];
+            for (let i = 0; i < cands.length; i += 10) {
+              const nowMs = Date.now();
+              const res = await Promise.all(cands.slice(i, i + 10).map(async c => {
+                const bars = ((await klines1m(c.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
+                return ['long', 'short'].map(side => detectSetup(bars, side))
+                  .filter(Boolean).map(s => ({ symbol: c.symbol, ...s }));
+              }));
+              for (const r of res) setups.push(...r);
+              await sleep(150);
+            }
+            log(`📐 Pass 1: ${setups.length} structures`);
+
+            // Pass 2: tape + score
+            const tapeCache = new Map();
+            const getTape = sym => {
+              if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
+              return tapeCache.get(sym);
+            };
+            const best = new Map();
+            const scoredAll = [];
+            const rejects = {};
+            const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
+            for (let i = 0; i < setups.length; i += 8) {
+              const res = await Promise.all(setups.slice(i, i + 8).map(async s => {
+                const tape = await getTape(s.symbol);
+                if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
+                const ev = evaluate(s, tape);
+                if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
+                return ev;
+              }));
+              for (const r of res) {
+                if (!r) continue;
+                scoredAll.push(r);
+                const cur = best.get(r.symbol);
+                if (!cur || r.score > cur.score) best.set(r.symbol, r);
+              }
+              await sleep(150);
+            }
+            const hist = {};
+            for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
+            log(`🔎 Rejects: ${JSON.stringify(rejects)}`);
+            log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
+
+            // Rank symbols by primary bias score
+            const ranked = [...best.values()].sort((a, b) => b.score - a.score);
+            log(`🏆 Top candidate biases (threshold ${C.minScore}):`);
+            ranked.slice(0, 10).forEach((r, i) => log(
+              `  ${i + 1}. ${r.symbol} ${r.side.toUpperCase()} bias | score ${r.score.toFixed(1)} | ` +
+              `tilt ${r.sideIncl.toFixed(1)}% | hold ${r.setup.holdAtr.toFixed(2)} ATR | risk ${r.riskPct.toFixed(2)}%`));
+
+            const qualified = ranked.filter(r => r.score >= C.minScore);
+            const openLegs = st.open.length;
+            const maxPairsAvail = Math.floor(Math.max(0, C.maxOpen - openLegs) / 2);
+            const pairSlots = Math.max(0, Math.min(TOP_N, maxPairsAvail));
+
+            if (pairSlots === 0) {
+              log(`⏸ Max open signals reached (${openLegs} legs open). Not re-dispatching.`);
+              await saveState(st);
+              return 'busy';
+            }
+            if (qualified.length === 0) {
+              log(`🛑 No setup ≥ ${C.minScore}. Best: ${ranked[0] ? ranked[0].score.toFixed(1) : 'n/a'}`);
+              await saveState(st);
+              return 'none';
+            }
+
+            // Build Hedged Pairs (1 Long + 1 Short per symbol)
+            const hedgedPairs = [];
+            for (const primary of qualified) {
+              if (hedgedPairs.length >= pairSlots) break;
+              const pair = buildHedgePair(primary);
+              if (pair) hedgedPairs.push(pair);
+            }
+
+            if (hedgedPairs.length === 0) {
+              log(`🛑 Failed to construct valid bracket risk on qualified setups.`);
+              await saveState(st);
+              return 'none';
+            }
+
+            const ts = Date.now();
+            const ideas = [];
+            for (let i = 0; i < hedgedPairs.length; i++) {
+              const pair = hedgedPairs[i];
+              const pairId = crypto.randomUUID();
+              for (const leg of pair.legs) {
+                const tpBps = Math.round(leg.rewardPct * 100);
+                const slBps = Math.round(leg.riskPct * 100);
+                ideas.push({
+                  idea_id:         crypto.randomUUID(),
+                  client_order_id: `${leg.side}_${pair.symbol.toLowerCase()}_${ts.toString().slice(-8)}_${i}_${leg.role.slice(0,3)}`,
+                  symbol:          pair.symbol.replace(/USDT$/, ''),
+                  symbol_full:     pair.symbol,
+                  quote:           'USDT',
+                  side:            leg.side,
+                  rank:            i + 1,
+                  is_hedge:        leg.isHedge,
+                  hedge_role:      leg.role,
+                  pair_id:         pairId,
+                  entry_policy:    'reversal_tilt_hedged',
+                  entry_type:      'limit',
+                  activation:      'on_fill',
+                  entry_mid:       leg.entry,
+                  entry_limit:     leg.entry,
+                  tp_abs:          leg.tp,
+                  sl_abs:          leg.stop,
+                  tp_bps:          tpBps,
+                  sl_bps:          slBps,
+                  rrr:             +(tpBps / slBps).toFixed(2),
+                  ttl_sec:         C.ttlMin * 60,
+                  size_bps:        50,
+                  notional_usd:    NOTIONAL,
+                  confidence:      Math.round(leg.score),
+                  p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null,
+                  regime:          'reversal_hedged_bracket',
+                  calib_key:       `side:${leg.side}|role:${leg.role}|strategy:reversal_tilt_hedged`,
+                  score_breakdown: Object.fromEntries(Object.entries(pair.primary.parts).map(([k, v]) => [k, +v.toFixed(2)])),
+                  features:        Object.fromEntries(Object.entries(pair.primary.f).map(([k, v]) => [k, +v.toFixed(2)])),
+                  pattern: {
+                    impulse_pct:      +pair.primary.setup.impulsePct.toFixed(3),
+                    impulse_atr:      +pair.primary.setup.impulseAtr.toFixed(2),
+                    hold_atr:         +pair.primary.setup.holdAtr.toFixed(2),
+                    stab_range_atr:   +pair.primary.setup.stabRangeAtr.toFixed(2),
+                    compression:      +pair.primary.setup.compression.toFixed(3),
+                    side_incline_pct: +pair.primary.sideIncl.toFixed(2),
+                    accel_delta:      +pair.primary.accelSide.toFixed(2),
+                  },
+                  reasons_text: [
+                    leg.role === 'primary'
+                      ? `PRIMARY setup: Impulse ${pair.primary.side.toUpperCase()} with tape tilt ${pair.primary.sideIncl.toFixed(1)}%`
+                      : `HEDGE cover: Opposing bracket stop at range boundary to capture breakout continuation`,
+                    `Leg ${leg.side.toUpperCase()}: SL ${leg.stop.toFixed(4)} (risk ${leg.riskPct.toFixed(2)}%), TP ${leg.tp.toFixed(4)} (reward ${leg.rewardPct.toFixed(2)}%, RR ${C.rrTarget}:1)`,
+                    `Paired bracket on ${pair.symbol}: if either side hits 3R target, net gain is +2R`,
+                  ],
+                });
+              }
+            }
+
+            const payload = {
+              ts: new Date(ts).toISOString(),
+              mode: 'normal',
+              source: 'external_pusher',
+              meta: {
+                origin: 'github_actions',
+                strategy: 'reversal-tilt-v3-hedged',
+                exchange: 'bybit_linear',
+                direction_policy: 'hedged_pair_long_short',
+                rr_target: C.rrTarget,
+                min_score: C.minScore,
+                live_record: { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
+                ideas_count: ideas.length,
+                pairs_count: hedgedPairs.length,
+              },
+              top_n: ideas.length,
+              ideas,
+            };
+
+            log(`📤 Pushing ${ideas.length} ideas (${hedgedPairs.length} hedged pairs):`);
+            ideas.forEach(id => log(`   ${id.symbol} ${id.side.toUpperCase()} [${id.hedge_role.toUpperCase()}] entry ${id.entry_mid} sl ${id.sl_abs} tp ${id.tp_abs}`));
+
+            const resp = await fetchT(PUSH_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+              body: JSON.stringify(payload)
+            }, 12000);
+            const txt = await resp.text().catch(() => '');
+            log('✅ Push response:', resp.status, txt.slice(0, 300));
+            if (!resp.ok) { await saveState(st); return 'push_failed'; }
+            if (PUSH_URL_V2) {
+              await fetchT(PUSH_URL_V2, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+                body: JSON.stringify(payload)
+              }, 12000).catch(() => {});
+            }
+
+            for (const leg of ideas) {
+              st.open.push({
+                id: leg.idea_id,
+                pair_id: leg.pair_id,
+                symbol_full: leg.symbol_full,
+                side: leg.side,
+                role: leg.hedge_role,
+                entry: leg.entry_mid,
+                stop: leg.sl_abs,
+                tp: leg.tp_abs,
+                score: leg.confidence,
+                opened_at: ts,
+                expires_at: ts + C.ttlMin * 60000,
+              });
+              st.cooldown[leg.symbol_full] = ts;
+            }
+            await saveState(st);
+            return 'pushed';
+          }
+          try {
+            const outcome = await main();
+            log(`🏁 Outcome: ${outcome}`);
+            if (outcome === 'none') {
+              await sleep(C.noSignalDelayMs);
+              await dispatchNextRun();
+            }
+          } catch (e) {
+            log('❌ Execution error:', e?.message || e);
+            process.exitCode = 1;
+          }
+          })();
+          NODE
+          EXIT_CODE=$?
+          set -e
+          if [[ $EXIT_CODE -ne 0 ]]; then
+            echo "[gha] Node exited $EXIT_CODE — sending fallback empty payload"
+            raw_push_url="$(printf '%s' "${WORKER_PUSH_URL}" | tr -d '\r\n')"
+            health_url="$(printf '%s' "${raw_push_url}" | sed -E 's#/signals/push(\?.*)?$#/health#')"
+            curl -g -sS -o /dev/null -w "[gha] health: %{http_code}\n" \
+              -H "Authorization: Bearer ${PUSH_TOKEN}" --max-time 8 "${health_url}" || true
+            now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+            payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error"},"top_n":0,"ideas":[]}'
+            mkdir -p /tmp && : > /tmp/push_resp.txt
+            http_code=$(curl -g -sS -o /tmp/push_resp.txt -w "%{http_code}" -X POST \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${PUSH_TOKEN}" \
+              --data-raw "${payload}" --max-time 12 "${raw_push_url}" || true)
+            echo "[gha] fallback push: ${http_code} $(head -c 200 /tmp/push_resp.txt || true)"
+            exit 0
+          fi
