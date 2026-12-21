@@ -14,28 +14,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      # ── Worker & Dispatch (from Code A) ──
-      WORKER_URL:           ${{ secrets.WORKER_URL }}
-      WORKER_URL_2:         ${{ secrets.WORKER_URL_2 }}
-      GITHUB_TOKEN:         ${{ secrets.GITHUB_TOKEN }}
-      GITHUB_REPOSITORY:    ${{ github.repository }}
+      # ── Worker & Dispatch ──
+      WORKER_URL:                 ${{ secrets.WORKER_URL }}
+      WORKER_URL_2:               ${{ secrets.WORKER_URL_2 }}
+      GITHUB_TOKEN:               ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY:          ${{ github.repository }}
       # ── Push targets ──
-      WORKER_PUSH_URL:      ${{ secrets.WORKER_PUSH_URL }}
-      PUSH_TOKEN:           ${{ secrets.PUSH_TOKEN }}
-      WORKER_PUSH_URL_V2:   ${{ secrets.WORKER_PUSH_URL_V2 }}
+      WORKER_PUSH_URL:            ${{ secrets.WORKER_PUSH_URL }}
+      PUSH_TOKEN:                 ${{ secrets.PUSH_TOKEN }}
+      WORKER_PUSH_URL_V2:         ${{ secrets.WORKER_PUSH_URL_V2 }}
       # ── State ──
-      GIST_TOKEN:           ${{ secrets.GIST_TOKEN }}
-      GIST_ID:              ${{ secrets.GIST_ID }}
+      GIST_TOKEN:                 ${{ secrets.GIST_TOKEN }}
+      GIST_ID:                    ${{ secrets.GIST_ID }}
+      # ── Feature Switches (Configurable) ──
+      ENABLE_HEDGE:               ${{ vars.ENABLE_HEDGE || 'true' }}
+      ENABLE_RUN_X:               ${{ vars.ENABLE_RUN_X || 'true' }}
+      CHECK_LIVE_POSITIONS:       ${{ vars.CHECK_LIVE_POSITIONS || 'true' }}
+      CHECK_POSITIONS_TIMEOUT_MS: "120000"
       # ── Tuning ──
-      TOP_N:                ${{ vars.TOP_N }}
-      NOTIONAL_USD:         ${{ vars.NOTIONAL_USD }}
-      BYBIT_PROXY:          "https://6uavkdheat.apps.bot-hosting.cloud"
-      BINANCE_PROXY:        "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
-      MIN_SCORE_THRESHOLD:  "65"
-      RR_TARGET:            "3"
-      MIN_TRADES_3M:        "25"
-      KILL_SWITCH_ENABLED:  "true"
-      NO_SIGNAL_DELAY_MS:   "300000"
+      TOP_N:                      ${{ vars.TOP_N }}
+      NOTIONAL_USD:               ${{ vars.NOTIONAL_USD }}
+      BYBIT_PROXY:                "https://6uavkdheat.apps.bot-hosting.cloud"
+      BINANCE_PROXY:              "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
+      MIN_SCORE_THRESHOLD:        "65"
+      RR_TARGET:                  "3"
+      MIN_TRADES_3M:              "25"
+      KILL_SWITCH_ENABLED:        "true"
+      NO_SIGNAL_DELAY_MS:         "300000"
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -54,12 +59,10 @@ jobs:
           (async () => {
           'use strict';
           const crypto = require('crypto');
-
           /* ───────────────────────── ENV / CONFIG ───────────────────────── */
           const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
-
           const UA            = 'gh-actions-sniper/3.0.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
@@ -72,38 +75,40 @@ jobs:
           const GH_REPO       = env('GITHUB_REPOSITORY', '');
           const TOP_N         = num('TOP_N', 1);
           const NOTIONAL      = num('NOTIONAL_USD', 300);
-
-          // ── Worker 2 URL (same as Code A) ──
-          const WORKER_URL_2 = (process.env.WORKER_URL_2 || process.env.WORKER_URL || '').replace(/\/+$/, '');
+          const WORKER_URL_2  = (process.env.WORKER_URL_2 || process.env.WORKER_URL || '').replace(/\/+$/, '');
 
           const C = {
-            universeSize:       num('UNIVERSE_SIZE', 60),
-            minTurnover:        num('MIN_TURNOVER_24H', 2000000),
-            binanceCheck:       flag('BINANCE_CROSSCHECK', true),
-            preBars:            num('PRE_BARS', 45),
-            stabBars:           num('STAB_BARS', 5),
-            minImpulseFloorPct: num('MIN_IMPULSE_FLOOR_PCT', 0.3),
-            minTrades3m:        num('MIN_TRADES_3M', 25),
-            maxTapeAgeSec:      num('MAX_TAPE_AGE_SEC', 30),
-            minTapeSpanSec:     num('MIN_TAPE_SPAN_SEC', 45),
-            tiltWindowSec:      num('TILT_WINDOW_SEC', 180),
-            accelWindowSec:     num('ACCEL_WINDOW_SEC', 60),
-            rrTarget:           num('RR_TARGET', 3),
-            minRiskPct:         num('MIN_RISK_PCT', 0.30),
-            maxRiskPct:         num('MAX_RISK_PCT', 2.0),
-            costPct:            num('COST_PCT', 0.12),
-            stopAtrBuffer:      num('STOP_ATR_BUFFER', 0.3),
-            ttlMin:             num('SIGNAL_TTL_MIN', 30),
-            minScore:           num('MIN_SCORE_THRESHOLD', 65),
-            tiltRampLo:         num('TILT_RAMP_LO', 48),
-            tiltFullLo:         num('TILT_FULL_LO', 53),
-            tiltFullHi:         num('TILT_FULL_HI', 57),
-            tiltZeroHi:         num('TILT_ZERO_HI', 65),
-            cooldownMin:        num('COOLDOWN_MIN', 25),
-            maxOpen:            num('MAX_OPEN_SIGNALS', 3),
-            killEnabled:        flag('KILL_SWITCH_ENABLED', true),
-            killMinSample:      num('KILL_MIN_SAMPLE', 30),
-            noSignalDelayMs:    num('NO_SIGNAL_DELAY_MS', 300000),
+            enableHedge:          flag('ENABLE_HEDGE', true),
+            enableRunX:           flag('ENABLE_RUN_X', true),
+            checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
+            checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
+            universeSize:         num('UNIVERSE_SIZE', 60),
+            minTurnover:          num('MIN_TURNOVER_24H', 2000000),
+            binanceCheck:         flag('BINANCE_CROSSCHECK', true),
+            preBars:              num('PRE_BARS', 45),
+            stabBars:             num('STAB_BARS', 5),
+            minImpulseFloorPct:   num('MIN_IMPULSE_FLOOR_PCT', 0.3),
+            minTrades3m:          num('MIN_TRADES_3M', 25),
+            maxTapeAgeSec:        num('MAX_TAPE_AGE_SEC', 30),
+            minTapeSpanSec:       num('MIN_TAPE_SPAN_SEC', 45),
+            tiltWindowSec:        num('TILT_WINDOW_SEC', 180),
+            accelWindowSec:       num('ACCEL_WINDOW_SEC', 60),
+            rrTarget:             num('RR_TARGET', 3),
+            minRiskPct:           num('MIN_RISK_PCT', 0.30),
+            maxRiskPct:           num('MAX_RISK_PCT', 2.0),
+            costPct:              num('COST_PCT', 0.12),
+            stopAtrBuffer:        num('STOP_ATR_BUFFER', 0.3),
+            ttlMin:               num('SIGNAL_TTL_MIN', 30),
+            minScore:             num('MIN_SCORE_THRESHOLD', 65),
+            tiltRampLo:           num('TILT_RAMP_LO', 48),
+            tiltFullLo:           num('TILT_FULL_LO', 53),
+            tiltFullHi:           num('TILT_FULL_HI', 57),
+            tiltZeroHi:           num('TILT_ZERO_HI', 65),
+            cooldownMin:          num('COOLDOWN_MIN', 25),
+            maxOpen:              num('MAX_OPEN_SIGNALS', 3),
+            killEnabled:          flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:        num('KILL_MIN_SAMPLE', 30),
+            noSignalDelayMs:      num('NO_SIGNAL_DELAY_MS', 300000),
           };
 
           const W = {
@@ -182,10 +187,13 @@ jobs:
           });
 
           /* ═══════════════════════════════════════════════════════════════
-             CODE A ── WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
-             (copied verbatim, same logic, same ENV keys)
+             WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
           ═══════════════════════════════════════════════════════════════ */
           async function triggerRunX(reason = 'worker2_positions_not_opened') {
+            if (!C.enableRunX) {
+              log(`ℹ️ [Config] run_X trigger disabled by ENABLE_RUN_X (reason: ${reason})`);
+              return false;
+            }
             const repo  = process.env.GITHUB_REPOSITORY;
             const token = process.env.GITHUB_TOKEN || process.env.GIST_TOKEN;
             if (!repo || !token) {
@@ -293,9 +301,6 @@ jobs:
             }
             return false;
           }
-          /* ═══════════════════════════════════════════════════════════════
-             END CODE A SECTION
-          ═══════════════════════════════════════════════════════════════ */
 
           /* ───────── PHASE 1: structure ───────── */
           function detectSetup(bars, side) {
@@ -521,6 +526,10 @@ jobs:
           }
 
           async function dispatchNextRun() {
+            if (!C.enableRunX) {
+              log('ℹ️ Next run dispatch skipped (ENABLE_RUN_X is disabled).');
+              return;
+            }
             const token = GIST_TOKEN || GH_TOKEN;
             if (!GH_REPO || !token) return log('⚠️ Cannot dispatch next run: repo/token missing');
             try {
@@ -539,19 +548,18 @@ jobs:
           ═══════════════════════════════════════════════════════════════ */
           async function main() {
             const now = Date.now();
+            log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions}`);
             const st  = await loadState();
             await resolveOpen(st, now);
             const live = stats(st.closed);
             log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% | ` +
                 `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
             for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
-
             if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
               log(`🧯 KILL SWITCH: negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
               await saveState(st);
               return 'killed';
             }
-
             const universe = await fetchUniverse();
             const openSyms = new Set(st.open.map(o => o.symbol_full));
             const cdMs     = C.cooldownMin * 60000;
@@ -582,12 +590,10 @@ jobs:
               return tapeCache.get(sym);
             };
 
-            // bestPerSym: keep BOTH sides if both qualify (hedge behaviour)
-            const scoredPerSym  = new Map();   // symbol → { long: ev|null, short: ev|null }
+            const scoredPerSym  = new Map();
             const scoredAll     = [];
             const rejects       = {};
             const bump          = k => { rejects[k] = (rejects[k] || 0) + 1; };
-
             for (let i = 0; i < setups.length; i += 8) {
               const res = await Promise.all(setups.slice(i, i + 8).map(async s => {
                 const tape = await getTape(s.symbol);
@@ -599,21 +605,18 @@ jobs:
               for (const r of res) {
                 if (!r) continue;
                 scoredAll.push(r);
-                // Store best score per (symbol, side) independently → enables hedge
                 if (!scoredPerSym.has(r.symbol)) scoredPerSym.set(r.symbol, { long: null, short: null });
                 const bucket = scoredPerSym.get(r.symbol);
                 if (!bucket[r.side] || r.score > bucket[r.side].score) bucket[r.side] = r;
               }
               await sleep(150);
             }
-
             const hist = {};
             for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
             log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
             log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
 
-            /* ── Rank by best side score, then hedge: add opposite side ── */
-            // 1. Take the best side per symbol (for ranking)
+            /* ── Rank by best side score ── */
             const bestPerSym = [...scoredPerSym.values()]
               .map(b => b.long && b.short
                 ? (b.long.score >= b.short.score ? b.long : b.short)
@@ -630,7 +633,6 @@ jobs:
 
             const qualified = bestPerSym.filter(r => r.score >= C.minScore);
             const slots     = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
-
             if (slots === 0) {
               log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
               await saveState(st);
@@ -642,48 +644,48 @@ jobs:
               return 'none';
             }
 
-            // 2. For each selected symbol, include BOTH sides (hedge behavior — same as Code A)
+            /* ── Build Ideas: One-sided vs Hedge (Configurable) ── */
             const selectedBase = qualified.slice(0, slots);
-            const hedgedIdeas  = [];
+            const finalPicks   = [];
 
             for (const primary of selectedBase) {
-              const sym     = primary.symbol;
-              const bucket  = scoredPerSym.get(sym);
-              const oppSide = primary.side === 'long' ? 'short' : 'long';
+              // Primary side
+              finalPicks.push({ ...primary, flipped: false });
 
-              // Push the primary side (scored)
-              hedgedIdeas.push({ ...primary, flipped: false });
+              // If Hedge enabled, also push opposite side
+              if (C.enableHedge) {
+                const sym     = primary.symbol;
+                const bucket  = scoredPerSym.get(sym);
+                const oppSide = primary.side === 'long' ? 'short' : 'long';
+                const opp     = bucket?.[oppSide];
 
-              // Push the opposite side: use scored opposite if it exists, otherwise mirror-flip
-              const opp = bucket?.[oppSide];
-              if (opp) {
-                hedgedIdeas.push({ ...opp, flipped: false });
-              } else {
-                // Mirror-flip: invert entry/stop/tp around current price (same as Code A logic)
-                const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
-                const entry    = primary.entry;
-                const riskAbs  = Math.abs(entry - primary.stop);
-                const flipStop = oppSide === 'long'
-                  ? entry * (1 - buffer)
-                  : entry * (1 + buffer);
-                const flipTp   = oppSide === 'long'
-                  ? entry * (1 + (primary.rewardPct / 100))
-                  : entry * (1 - (primary.rewardPct / 100));
-                hedgedIdeas.push({
-                  ...primary,
-                  side:       oppSide,
-                  stop:       flipStop,
-                  tp:         flipTp,
-                  sideIncl:   100 - primary.sideIncl,
-                  accelSide:  -primary.accelSide,
-                  flipped:    true,
-                });
+                if (opp) {
+                  finalPicks.push({ ...opp, flipped: false });
+                } else {
+                  // Mirror flip
+                  const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
+                  const entry    = primary.entry;
+                  const flipStop = oppSide === 'long' ? entry * (1 - buffer) : entry * (1 + buffer);
+                  const flipTp   = oppSide === 'long'
+                    ? entry * (1 + (primary.rewardPct / 100))
+                    : entry * (1 - (primary.rewardPct / 100));
+
+                  finalPicks.push({
+                    ...primary,
+                    side:       oppSide,
+                    stop:       flipStop,
+                    tp:         flipTp,
+                    sideIncl:   100 - primary.sideIncl,
+                    accelSide:  -primary.accelSide,
+                    flipped:    true,
+                  });
+                }
               }
             }
 
             /* ── Build idea objects ── */
             const ts    = Date.now();
-            const ideas = hedgedIdeas.map((r, i) => {
+            const ideas = finalPicks.map((r, i) => {
               const tpBps = Math.round(r.rewardPct * 100);
               const slBps = Math.round(r.riskPct   * 100);
               return {
@@ -694,7 +696,7 @@ jobs:
                 quote:           'USDT',
                 side:            r.side,
                 rank:            i + 1,
-                entry_policy:    'reversal_tilt_scored_hedge',
+                entry_policy:    C.enableHedge ? 'reversal_tilt_scored_hedge' : 'reversal_tilt_scored',
                 entry_type:      'limit',
                 activation:      'on_fill',
                 entry_mid:       r.entry,
@@ -709,8 +711,8 @@ jobs:
                 notional_usd:    NOTIONAL,
                 confidence:      Math.round(r.score),
                 p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null,
-                regime:          'reversal_accumulation_hedge',
-                calib_key:       `side:${r.side}|strategy:reversal_tilt_scored_hedge`,
+                regime:          C.enableHedge ? 'reversal_accumulation_hedge' : 'reversal_accumulation',
+                calib_key:       `side:${r.side}|strategy:reversal_tilt_scored`,
                 flipped:         r.flipped || false,
                 score_breakdown: r.parts
                   ? Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)]))
@@ -747,9 +749,9 @@ jobs:
               source: 'external_pusher',
               meta: {
                 origin:           'github_actions',
-                strategy:         'reversal-tilt-v3-scored-hedge',
+                strategy:         C.enableHedge ? 'reversal-tilt-v3-scored-hedge' : 'reversal-tilt-v3-scored-directional',
                 exchange:         'bybit_linear',
-                direction_policy: 'auto_long_short_hedge',
+                direction_policy: C.enableHedge ? 'auto_long_short_hedge' : 'auto_directional_single',
                 rr_target:        C.rrTarget,
                 min_score:        C.minScore,
                 live_record:      { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
@@ -759,7 +761,7 @@ jobs:
               ideas,
             };
 
-            log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbols × 2 sides [hedge]):`);
+            log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
             log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''} (${i.confidence})`).join(', ')}`);
 
             const resp = await fetchT(PUSH_URL, {
@@ -767,9 +769,9 @@ jobs:
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
               body: JSON.stringify(payload)
             }, 12000);
+
             const txt = await resp.text().catch(() => '');
             log('✅ Push response:', resp.status, txt.slice(0, 300));
-
             if (!resp.ok) { await saveState(st); return 'push_failed'; }
 
             if (PUSH_URL_V2) {
@@ -783,7 +785,7 @@ jobs:
             /* ── Update state ── */
             for (const idea of ideas) {
               st.open.push({
-                id:         crypto.randomUUID(),
+                id:          crypto.randomUUID(),
                 symbol_full: idea.symbol_full,
                 side:        idea.side,
                 entry:       idea.entry_mid,
@@ -797,18 +799,19 @@ jobs:
             }
             await saveState(st);
 
-            /* ════════════════════════════════════════════════════════════
-               CODE A ── 2-MIN LIVE POSITION ANALYSIS (verbatim behaviour)
-            ════════════════════════════════════════════════════════════ */
-            log('⏳ Starting 2-minute check on Worker 2 to verify all positions opened...');
-            const posOk = await checkWorker2Positions(ideas, 120000);
-            if (posOk) {
-              log('🎉 SUCCESS: Worker 2 confirmed open positions for all sent ideas. Finishing job.');
+            /* ── Configurable Live Position Check (Worker 2) ── */
+            if (C.checkLivePositions) {
+              log(`⏳ Starting live position check on Worker 2 (${C.checkPositionsWaitMs / 1000}s window)...`);
+              const posOk = await checkWorker2Positions(ideas, C.checkPositionsWaitMs);
+              if (posOk) {
+                log('🎉 SUCCESS: Worker 2 confirmed open positions for all sent ideas.');
+              } else {
+                log('❌ FAILED: Worker 2 did NOT open all sent positions within time window!');
+                await triggerRunX('worker2_positions_missing');
+              }
             } else {
-              log('❌ FAILED: Worker 2 did NOT open all sent positions within 2 minutes!');
-              await triggerRunX('worker2_positions_missing_after_2min');
+              log('⏭️ Skipping Worker 2 live position verification (CHECK_LIVE_POSITIONS is false).');
             }
-            /* ════════════════════════════════════════════════════════════ */
 
             return 'pushed';
           }
@@ -822,10 +825,9 @@ jobs:
             }
           } catch (e) {
             log('❌ Execution error:', e?.message || e);
-            await triggerRunX('pusher_exception_dispatch');   // same as Code A
+            await triggerRunX('pusher_exception_dispatch');
             process.exitCode = 1;
           }
-
           })();
           NODE
           EXIT_CODE=$?
