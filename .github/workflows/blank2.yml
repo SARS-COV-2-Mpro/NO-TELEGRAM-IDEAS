@@ -1,4 +1,4 @@
-name: Ideas Pusher v4 (Auto Long/Short · Scored Reversal Tilt · 60m Extreme Entry · RR 3:1 · Hedge + W2 Check)
+name: Ideas Pusher v5 (Auto Long/Short · 2h Mover Filter · 60m Extreme Entry · RR 3:1 · Hedge + W2 Check)
 on:
   repository_dispatch:
     types: [run_X]
@@ -7,7 +7,7 @@ permissions:
   contents: write
   actions: write
 concurrency:
-  group: ideas-reversal-tilt-v4
+  group: ideas-reversal-tilt-v5
   cancel-in-progress: false
 jobs:
   push:
@@ -41,6 +41,11 @@ jobs:
       MIN_TRADES_3M:              "25"
       KILL_SWITCH_ENABLED:        "true"
       NO_SIGNAL_DELAY_MS:         "300000"
+      # ── 2h Mover Filter ──
+      MIN_CHANGE_PCT:             "2"     # min absolute % move over window (2 = 2%)
+      CHANGE_WINDOW_MIN:          "120"   # lookback window in minutes (2 hours)
+      UNIVERSE_POOL:              "120"   # top N by 24h turnover to scan before change filter
+      UNIVERSE_SIZE:              "60"    # max coins kept after change filter
       # ── 60m Best Entry (Extreme) ──
       BEST_ENTRY_WINDOW_MIN:      "60"    # lookback for 60m high (short) / 60m low (long)
       BEST_ENTRY_TOLERANCE_BPS:   "30"    # max distance from extreme to count as "at extreme"
@@ -68,7 +73,7 @@ jobs:
           const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
-          const UA            = 'gh-actions-sniper/4.0.0';
+          const UA            = 'gh-actions-sniper/5.0.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
           const PUSH_URL      = env('WORKER_PUSH_URL', '');
@@ -87,7 +92,10 @@ jobs:
             checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
             checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
             universeSize:         num('UNIVERSE_SIZE', 60),
+            universePool:         num('UNIVERSE_POOL', 120),
             minTurnover:          num('MIN_TURNOVER_24H', 2000000),
+            minChangePct:         num('MIN_CHANGE_PCT', 2),
+            changeWindowMin:      num('CHANGE_WINDOW_MIN', 120),
             binanceCheck:         flag('BINANCE_CROSSCHECK', true),
             preBars:              num('PRE_BARS', 45),
             stabBars:             num('STAB_BARS', 5),
@@ -184,6 +192,16 @@ jobs:
             const pc = bars[i].c;
             return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
           });
+          /* ───────── 2h MOVER CHANGE ─────────
+             % move from the open of the first bar in the window
+             to the close of the last closed bar.                 */
+          function changePctOf(bars, windowMin) {
+            if (bars.length < windowMin) return null;
+            const start = bars[bars.length - windowMin];
+            const last  = bars[bars.length - 1];
+            if (!(start.o > 0)) return null;
+            return ((last.c - start.o) / start.o) * 100;
+          }
           /* ───────── 60m EXTREME REFERENCE ─────────
              short → highest high of last N min
              long  → lowest low of last N min        */
@@ -550,16 +568,39 @@ jobs:
             }
             st.open = stillOpen;
           }
-          /* ───────── UNIVERSE ───────── */
-          async function fetchUniverse() {
+          /* ───────── UNIVERSE (2h mover filter) ─────────
+             1. top UNIVERSE_POOL by 24h turnover
+             2. fetch 1m bars, keep coins with |2h change| >= MIN_CHANGE_PCT
+             3. sort by |2h change| desc, cap at UNIVERSE_SIZE
+             bars of kept coins are cached to avoid refetching in pass 1 */
+          async function fetchUniverse(barsCache) {
             const t = await bybit('/v5/market/tickers?category=linear');
             if (!Array.isArray(t?.list)) return [];
             const bin = C.binanceCheck ? await binanceSymbols() : null;
-            return t.list
+            const pool = t.list
               .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
               .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
               .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
               .sort((a, b) => b.turnover - a.turnover)
+              .slice(0, C.universePool);
+            log(`🔭 Pool ${pool.length} (top by 24h turnover) → checking ${C.changeWindowMin}m change ≥ ${C.minChangePct}%`);
+            const moved = [];
+            for (let i = 0; i < pool.length; i += 10) {
+              const nowMs = Date.now();
+              const res = await Promise.all(pool.slice(i, i + 10).map(async x => {
+                const bars = ((await klines1m(x.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
+                return { ...x, bars, changePct: changePctOf(bars, C.changeWindowMin) };
+              }));
+              for (const r of res) {
+                if (r.changePct == null) continue;
+                if (Math.abs(r.changePct) < C.minChangePct) continue;
+                barsCache.set(r.symbol, r.bars);
+                moved.push({ symbol: r.symbol, last: r.last, turnover: r.turnover, changePct: r.changePct });
+              }
+              await sleep(150);
+            }
+            return moved
+              .sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct))
               .slice(0, C.universeSize);
           }
           async function dispatchNextRun() {
@@ -585,6 +626,7 @@ jobs:
           async function main() {
             const now = Date.now();
             log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
+                `Mover ${C.changeWindowMin}m ≥${C.minChangePct}% | ` +
                 `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
             const st  = await loadState();
             await resolveOpen(st, now);
@@ -598,25 +640,26 @@ jobs:
               await saveState(st);
               return 'killed';
             }
-            const universe = await fetchUniverse();
-            const openSyms = new Set(st.open.map(o => o.symbol_full));
-            const cdMs     = C.cooldownMin * 60000;
-            const cands    = universe.filter(c =>
+            const barsCache = new Map();
+            const universe  = await fetchUniverse(barsCache);
+            const openSyms  = new Set(st.open.map(o => o.symbol_full));
+            const cdMs      = C.cooldownMin * 60000;
+            const cands     = universe.filter(c =>
               !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
-            log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+            log(`🌐 Movers ≥${C.minChangePct}% (${C.changeWindowMin}m): ${universe.length} | candidates ${cands.length}`);
+            if (universe.length) {
+              log(`   top movers: ${universe.slice(0, 5).map(u => `${u.symbol} ${u.changePct >= 0 ? '+' : ''}${u.changePct.toFixed(2)}%`).join(', ')}`);
+            }
             /* ── Pass 1: structure, both directions ── */
             const setups = [];
-            for (let i = 0; i < cands.length; i += 10) {
-              const nowMs = Date.now();
-              const res = await Promise.all(cands.slice(i, i + 10).map(async c => {
-                const bars = ((await klines1m(c.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
-                return ['long', 'short']
-                  .map(side => detectSetup(bars, side))
-                  .filter(Boolean)
-                  .map(s => ({ symbol: c.symbol, ...s }));
-              }));
-              for (const r of res) setups.push(...r);
-              await sleep(150);
+            for (const c of cands) {
+              const bars = barsCache.get(c.symbol) ?? ((await klines1m(c.symbol, 200)) || [])
+                .filter(b => b.t + 60000 <= Date.now());
+              const res = ['long', 'short']
+                .map(side => detectSetup(bars, side))
+                .filter(Boolean)
+                .map(s => ({ symbol: c.symbol, change2h: c.changePct, ...s }));
+              setups.push(...res);
             }
             // Closest-to-60m-extreme first so the immediate fast-path triggers earliest
             setups.sort((a, b) => a.extDistBps - b.extDistBps);
@@ -638,7 +681,7 @@ jobs:
                 if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
                 const ev = evaluate(s, tape);
                 if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
-                return ev;
+                return { ...ev, change2h: s.change2h };
               }));
               for (const r of res) {
                 if (!r) continue;
@@ -672,7 +715,8 @@ jobs:
             log(`🏆 Top candidates (threshold ${C.minScore}, extreme floor ${C.bestMinScore}):`);
             bestPerSym.slice(0, 10).forEach((r, i) => log(
               `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}${r.extreme ? ' ⚡EXTREME' : ''} | score ${r.score.toFixed(1)} | ` +
-              `dist60m ${r.extDistBps.toFixed(1)}bps | tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
+              `2h ${r.change2h >= 0 ? '+' : ''}${r.change2h.toFixed(2)}% | dist60m ${r.extDistBps.toFixed(1)}bps | ` +
+              `tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
               `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
               `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
             const qualified = bestPerSym
@@ -761,6 +805,7 @@ jobs:
                 flipped:         r.flipped || false,
                 best_entry_extreme: !!r.extreme,
                 extreme_dist_bps:   dist,
+                change_2h_pct:      +(r.change2h ?? 0).toFixed(2),
                 score_breakdown: r.parts
                   ? Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)]))
                   : {},
@@ -782,12 +827,14 @@ jobs:
                   tape_span_sec:    r.tape?.spanSec   ?? 0,
                   extreme_ref:      r.extremeRef != null ? +r.extremeRef.toFixed(8) : null,
                   extreme_dist_bps: dist,
+                  change_2h_pct:    +(r.change2h ?? 0).toFixed(2),
                 },
                 reasons_text: [
                   `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${(r.setup?.impulsePct ?? 0).toFixed(2)}% (${(r.setup?.impulseAtr ?? 0).toFixed(1)}x ATR)`,
                   `Hold: ${(r.setup?.holdAtr ?? 0).toFixed(2)} ATR, range ${(r.setup?.stabRangeAtr ?? 0).toFixed(2)} ATR, compression ${(r.setup?.compression ?? 0).toFixed(2)}`,
                   `Tape: ${(r.sideIncl ?? 0).toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${(r.accelSide ?? 0).toFixed(2)}`,
                   `${C.bestWindowMin}m ${r.side === 'long' ? 'low' : 'high'} ${r.extreme ? `AT extreme (${dist} bps)` : `not at extreme (${dist ?? 'n/a'} bps)`}`,
+                  `${C.changeWindowMin}m move ${(r.change2h ?? 0) >= 0 ? '+' : ''}${(r.change2h ?? 0).toFixed(2)}%`,
                   `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
                 ],
               };
@@ -798,11 +845,16 @@ jobs:
               source: 'external_pusher',
               meta: {
                 origin:           'github_actions',
-                strategy:         C.enableHedge ? 'reversal-tilt-v4-extreme-hedge' : 'reversal-tilt-v4-extreme-directional',
+                strategy:         C.enableHedge ? 'reversal-tilt-v5-mover-hedge' : 'reversal-tilt-v5-mover-directional',
                 exchange:         'bybit_linear',
                 direction_policy: C.enableHedge ? 'auto_long_short_hedge' : 'auto_directional_single',
                 rr_target:        C.rrTarget,
                 min_score:        C.minScore,
+                mover_filter: {
+                  window_min:     C.changeWindowMin,
+                  min_change_pct: C.minChangePct,
+                  pool_size:      C.universePool,
+                },
                 best_entry: {
                   window_min:     C.bestWindowMin,
                   tolerance_bps:  C.bestTolBps,
@@ -816,7 +868,7 @@ jobs:
               ideas,
             };
             log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
-            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence})`).join(', ')}`);
+            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence}, 2h ${i.change_2h_pct >= 0 ? '+' : ''}${i.change_2h_pct}%)`).join(', ')}`);
             const resp = await fetchT(PUSH_URL, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
