@@ -12,7 +12,7 @@ concurrency:
 jobs:
   push:
     runs-on: ubuntu-latest
-    timeout-minutes: 16   # ▶ CHANGED (was 12) – room for the 3-min prediction wait
+    timeout-minutes: 12
     env:
       # ── Worker & Dispatch ──
       WORKER_URL:                 ${{ secrets.WORKER_URL }}
@@ -41,9 +41,6 @@ jobs:
       MIN_TRADES_3M:              "25"
       KILL_SWITCH_ENABLED:        "true"
       NO_SIGNAL_DELAY_MS:         "300000"
-      # ▶ NEW – 3-min prediction stage
-      PREDICT_ENABLED:            ${{ vars.PREDICT_ENABLED || 'true' }}
-      PREDICT_WAIT_MS:            "180000"
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -79,6 +76,7 @@ jobs:
           const TOP_N         = num('TOP_N', 1);
           const NOTIONAL      = num('NOTIONAL_USD', 300);
           const WORKER_URL_2  = (process.env.WORKER_URL_2 || process.env.WORKER_URL || '').replace(/\/+$/, '');
+
           const C = {
             enableHedge:          flag('ENABLE_HEDGE', true),
             enableRunX:           flag('ENABLE_RUN_X', true),
@@ -111,20 +109,13 @@ jobs:
             killEnabled:          flag('KILL_SWITCH_ENABLED', true),
             killMinSample:        num('KILL_MIN_SAMPLE', 30),
             noSignalDelayMs:      num('NO_SIGNAL_DELAY_MS', 300000),
-            // ▶ NEW – 3-min prediction stage
-            predEnabled:          flag('PREDICT_ENABLED', true),
-            predWaitMs:           num('PREDICT_WAIT_MS', 180000),
-            predMaxCandidates:    num('PREDICT_MAX_CANDIDATES', 6),
-            predMaxAdj:           num('PREDICT_MAX_ADJ', 8),        // ± score points from prediction
-            predConfirmAdj:       num('PREDICT_CONFIRM_ADJ', 6),    // ± score points from confirmation
-            predMinZ:             num('PREDICT_MIN_Z', 0.10),       // below -this => "adverse", dropped
-            predConfirmMinZ:      num('PREDICT_CONFIRM_MIN_Z', 0),  // realized z must be >= this
-            predMoveK:            num('PREDICT_MOVE_K', 0.6),       // expected-move scale (x ATR*sqrt(3))
           };
+
           const W = {
             impulse: 10, hold: 10, tight: 10, compression: 8, location: 10, proximity: 10,
             tilt: 18, accel: 12, absorption: 5, room: 4, tape: 3
           };
+
           /* ───────────────────────── HELPERS ───────────────────────── */
           const log   = (...a) => console.log('[gha]', ...a);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -132,6 +123,7 @@ jobs:
           const ramp  = (x, a, b) => clamp((x - a) / (b - a), 0, 1);
           const avg   = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
           const bucketLabel = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
+
           async function fetchT(url, opts = {}, ms = 9000) {
             const ac = new AbortController();
             const timer = setTimeout(() => ac.abort(), ms);
@@ -142,6 +134,7 @@ jobs:
               });
             } finally { clearTimeout(timer); }
           }
+
           async function bybit(path) {
             for (const base of [BYBIT_PROXY, 'https://api.bybit.com'].filter(Boolean)) {
               try {
@@ -153,6 +146,7 @@ jobs:
             }
             return null;
           }
+
           async function binanceSymbols() {
             for (const base of [BINANCE_PROXY, 'https://fapi.binance.com'].filter(Boolean)) {
               try {
@@ -169,24 +163,29 @@ jobs:
             }
             return null;
           }
+
           function toBars(list) {
             return list
               .map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }))
               .filter(b => b.h > 0 && b.l > 0)
               .reverse();
           }
+
           async function klines1m(symbol, limit = 200) {
             const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&limit=${limit}`);
             return Array.isArray(r?.list) ? toBars(r.list) : null;
           }
+
           async function klinesFrom(symbol, startMs) {
             const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&start=${startMs}&limit=1000`);
             return Array.isArray(r?.list) ? toBars(r.list) : null;
           }
+
           const trueRanges = bars => bars.slice(1).map((b, i) => {
             const pc = bars[i].c;
             return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
           });
+
           /* ═══════════════════════════════════════════════════════════════
              WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
           ═══════════════════════════════════════════════════════════════ */
@@ -224,6 +223,7 @@ jobs:
               return false;
             }
           }
+
           async function checkWorker2Positions(targetPicks, maxWaitMs = 120000) {
             if (!targetPicks || targetPicks.length === 0) {
               log('ℹ️ No ideas sent to verify. Skipping Worker 2 check.');
@@ -301,6 +301,7 @@ jobs:
             }
             return false;
           }
+
           /* ───────── PHASE 1: structure ───────── */
           function detectSetup(bars, side) {
             const S = C.stabBars, P = C.preBars, N = bars.length;
@@ -341,6 +342,7 @@ jobs:
             return { side, hi, lo, stabHi, stabLo, impulsePct, atrPct,
                      impulseAtr, stabRangeAtr, holdAtr, compression, retrace };
           }
+
           /* ───────── PHASE 2: tape flow ───────── */
           function inclineOf(trades) {
             let bv = 0, sv = 0, bc = 0, sc = 0;
@@ -352,6 +354,7 @@ jobs:
             const cr = bc + sc > 0 ? bc / (bc + sc) : 0.5;
             return { incl: (vr * 0.6 + cr * 0.4) * 100, n: trades.length };
           }
+
           async function tapeFlow(symbol, now) {
             const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
             if (!Array.isArray(r?.list) || r.list.length === 0) return { reject: 'no_tape' };
@@ -385,6 +388,7 @@ jobs:
               spanSec:      +spanSec.toFixed(0),
             };
           }
+
           /* ───────── PHASE 3: score ───────── */
           function evaluate(setup, tape) {
             const L        = setup.side === 'long';
@@ -424,126 +428,7 @@ jobs:
             return { symbol: setup.symbol, side: setup.side, setup, tape,
                      entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score };
           }
-          /* ═══════════════════════════════════════════════════════════════
-             ▶ NEW – PHASE 4: 3-MIN PRICE PREDICTION → WAIT → CONFIRM
-             z is side-signed: +1 = price expected to move in favour of the
-             trade over the next 3 min, -1 = against.
-          ═══════════════════════════════════════════════════════════════ */
-          function predict3m(cand, tape, closedBars) {
-            const L        = cand.side === 'long';
-            const atrPct   = cand.setup.atrPct;
-            const sideIncl = L ? tape.tiltIncl : 100 - tape.tiltIncl;
-            const accelSide= L ? tape.accelDelta : -tape.accelDelta;
-            const n        = closedBars.length;
-            let momAtr = 0;
-            if (n >= 4) {
-              const ref = closedBars[n - 4].c, lastC = closedBars[n - 1].c;
-              const mv  = ((lastC - ref) / ref) * 100;
-              momAtr    = (L ? mv : -mv) / atrPct;
-            }
-            const tiltZ  = clamp((sideIncl - 50) / 10, -1, 1);
-            const accelZ = clamp(accelSide / 3, -1, 1);
-            const momZ   = clamp(momAtr / 2, -1, 1);
-            const z      = 0.45 * tiltZ + 0.30 * accelZ + 0.25 * momZ;
-            const sigmaPct    = atrPct * Math.sqrt(3) * C.predMoveK;     // 1σ-ish 3-min move
-            const expMovePct  = z * sigmaPct;                            // favourable move (signed)
-            const p0          = tape.lastPrice;
-            const predPrice   = p0 * (1 + (L ? 1 : -1) * expMovePct / 100);
-            const dir = z >= C.predMinZ ? 'favorable' : z <= -C.predMinZ ? 'adverse' : 'flat';
-            return { z, tiltZ, accelZ, momZ, sigmaPct, expMovePct, p0, predPrice, dir,
-                     adj: z * C.predMaxAdj };
-          }
-          async function predictAndConfirm(qualified, slots, scoredPerSym) {
-            const pool = qualified.slice(0, C.predMaxCandidates);
-            log(`🔮 3-min prediction on ${pool.length} qualified candidate(s)...`);
-            /* — Step 1: predict — */
-            const preds = (await Promise.all(pool.map(async cand => {
-              const t0 = Date.now();
-              let tape = await tapeFlow(cand.symbol, t0);
-              if (tape.reject) tape = cand.tape;
-              const bars = ((await klines1m(cand.symbol, 40)) || []).filter(b => b.t + 60000 <= t0);
-              const pred = predict3m(cand, tape, bars);
-              const adjScore = clamp(cand.score + pred.adj, 0, 100);
-              log(`  🔮 ${cand.symbol} ${cand.side.toUpperCase()} | base ${cand.score.toFixed(1)} → ${adjScore.toFixed(1)} ` +
-                  `(${pred.adj >= 0 ? '+' : ''}${pred.adj.toFixed(1)}) | z ${pred.z.toFixed(2)} ${pred.dir} | ` +
-                  `now ${pred.p0} → pred(3m) ${pred.predPrice.toPrecision(7)} ` +
-                  `[tilt ${pred.tiltZ.toFixed(2)} accel ${pred.accelZ.toFixed(2)} mom ${pred.momZ.toFixed(2)}]`);
-              return { cand, pred, adjScore, t0 };
-            }))).filter(Boolean);
-            const shortlist = preds
-              .filter(p => p.pred.dir !== 'adverse' && p.adjScore >= C.minScore)
-              .sort((a, b) => b.adjScore - a.adjScore)
-              .slice(0, slots);
-            if (shortlist.length === 0) {
-              log(`🛑 Prediction filter: no candidate predicted favourable with adjusted score ≥ ${C.minScore}.`);
-              return [];
-            }
-            /* — Step 2: wait — */
-            const t0max   = Math.max(...shortlist.map(s => s.t0));
-            const waitFor = Math.max(0, C.predWaitMs - (Date.now() - t0max));
-            log(`⏳ Waiting ${Math.round(waitFor / 1000)}s to confirm 3-min prediction for: ` +
-                shortlist.map(s => `${s.cand.symbol} ${s.cand.side.toUpperCase()}`).join(', '));
-            await sleep(waitFor);
-            /* — Step 3: confirm — */
-            const confirmed = [];
-            for (const { cand, pred, t0 } of shortlist) {
-              const L   = cand.side === 'long';
-              const tag = `${cand.symbol} ${cand.side.toUpperCase()}`;
-              const fresh = await tapeFlow(cand.symbol, Date.now());
-              if (fresh.reject) { log(`  ❌ ${tag}: confirm tape ${fresh.reject}`); continue; }
-              const p1 = fresh.lastPrice;
-              const bars = (await klinesFrom(cand.symbol, Math.floor(t0 / 60000) * 60000)) || [];
-              if (bars.length) {
-                const maxH = Math.max(...bars.map(b => b.h));
-                const minL = Math.min(...bars.map(b => b.l));
-                if (L ? minL <= cand.stop : maxH >= cand.stop) { log(`  ❌ ${tag}: stop level touched during wait`); continue; }
-                if (L ? maxH >= cand.tp   : minL <= cand.tp)   { log(`  ❌ ${tag}: TP level already reached during wait`); continue; }
-              }
-              const realPct  = ((L ? p1 - pred.p0 : pred.p0 - p1) / pred.p0) * 100;
-              const realZ    = clamp(realPct / Math.max(pred.sigmaPct, 1e-9), -1, 1);
-              const hit      = Math.sign(realPct) === Math.sign(pred.expMovePct);
-              log(`  🔎 ${tag}: predicted ${pred.expMovePct >= 0 ? '+' : ''}${pred.expMovePct.toFixed(3)}% → ` +
-                  `realized ${realPct >= 0 ? '+' : ''}${realPct.toFixed(3)}% (z ${realZ.toFixed(2)}) | ` +
-                  `${hit ? 'DIRECTION HIT' : 'DIRECTION MISS'} | price ${pred.p0} → ${p1}`);
-              if (realZ < C.predConfirmMinZ) { log(`  ❌ ${tag}: price moved against side (z ${realZ.toFixed(2)} < ${C.predConfirmMinZ})`); continue; }
-              const ev = evaluate(cand.setup, fresh);
-              if (ev.reject) { log(`  ❌ ${tag}: re-evaluation rejected (${ev.reject})`); continue; }
-              const confirmAdj = realZ * C.predConfirmAdj;
-              const finalScore = clamp(ev.score + pred.adj + confirmAdj, 0, 100);
-              log(`  📊 ${tag}: fresh base ${ev.score.toFixed(1)} + pred ${pred.adj.toFixed(1)} + confirm ${confirmAdj.toFixed(1)} = ${finalScore.toFixed(1)}`);
-              if (finalScore < C.minScore) { log(`  ❌ ${tag}: final score < ${C.minScore}`); continue; }
-              ev.baseScore = ev.score;
-              ev.score     = finalScore;
-              ev.parts     = { ...ev.parts, prediction: pred.adj, confirmation: confirmAdj };
-              ev.pred      = {
-                window_sec:    Math.round(C.predWaitMs / 1000),
-                z:             +pred.z.toFixed(3),
-                direction:     pred.dir,
-                price_at_pred: pred.p0,
-                predicted_px:  +pred.predPrice.toPrecision(8),
-                exp_move_pct:  +pred.expMovePct.toFixed(4),
-                price_at_conf: p1,
-                realized_pct:  +realPct.toFixed(4),
-                realized_z:    +realZ.toFixed(3),
-                direction_hit: hit,
-                pred_adj:      +pred.adj.toFixed(2),
-                confirm_adj:   +confirmAdj.toFixed(2),
-              };
-              /* refresh scored buckets so the hedge leg uses the fresh tape too */
-              const bucket  = scoredPerSym.get(cand.symbol) || { long: null, short: null };
-              bucket[cand.side] = ev;
-              const oppSide = cand.side === 'long' ? 'short' : 'long';
-              if (bucket[oppSide]) {
-                const oppEv = evaluate(bucket[oppSide].setup, fresh);
-                bucket[oppSide] = oppEv.reject ? null : oppEv;
-              }
-              scoredPerSym.set(cand.symbol, bucket);
-              confirmed.push(ev);
-            }
-            confirmed.sort((a, b) => b.score - a.score);
-            log(`✅ Prediction confirmed ${confirmed.length}/${shortlist.length}`);
-            return confirmed;
-          }
+
           /* ───────── STATE (Gist) ───────── */
           async function loadState() {
             if (!GIST_TOKEN || !GIST_ID) return { cooldown: {}, open: [], closed: [], persist: false };
@@ -560,6 +445,7 @@ jobs:
               return { cooldown: {}, open: [], closed: [], persist: false };
             }
           }
+
           async function saveState(st) {
             if (!GIST_TOKEN || !GIST_ID || !st.persist) return;
             const now = Date.now();
@@ -574,6 +460,7 @@ jobs:
               }, 10000);
             } catch (e) { log('⚠️ State save failed:', e?.message || e); }
           }
+
           function stats(closed) {
             const n       = closed.length;
             const wins    = closed.filter(c => c.result === 'win').length;
@@ -582,6 +469,7 @@ jobs:
             return { n, wins, losses, timeouts: n - wins - losses,
                      wr: n ? (wins / n) * 100 : 0, avgR };
           }
+
           function bucketStats(closed) {
             const m = {};
             for (const c of closed) {
@@ -593,6 +481,7 @@ jobs:
             return Object.entries(m).map(([k, v]) =>
               `${k}: n${v.n} WR ${(v.w / v.n * 100).toFixed(0)}% avgR ${(v.r / v.n).toFixed(2)}`);
           }
+
           /* ───────── RESOLVE OPEN SIGNALS ───────── */
           async function resolveOpen(st, now) {
             const stillOpen = [];
@@ -622,6 +511,7 @@ jobs:
             }
             st.open = stillOpen;
           }
+
           /* ───────── UNIVERSE ───────── */
           async function fetchUniverse() {
             const t = await bybit('/v5/market/tickers?category=linear');
@@ -634,6 +524,7 @@ jobs:
               .sort((a, b) => b.turnover - a.turnover)
               .slice(0, C.universeSize);
           }
+
           async function dispatchNextRun() {
             if (!C.enableRunX) {
               log('ℹ️ Next run dispatch skipped (ENABLE_RUN_X is disabled).');
@@ -651,12 +542,13 @@ jobs:
               log(r.status === 204 ? '🚀 Next run_X dispatched.' : `⚠️ Dispatch status ${r.status}`);
             } catch (e) { log('❌ Dispatch error:', e?.message || e); }
           }
+
           /* ═══════════════════════════════════════════════════════════════
              MAIN
           ═══════════════════════════════════════════════════════════════ */
           async function main() {
             const now = Date.now();
-            log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | Predict3m=${C.predEnabled}`);
+            log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions}`);
             const st  = await loadState();
             await resolveOpen(st, now);
             const live = stats(st.closed);
@@ -674,6 +566,7 @@ jobs:
             const cands    = universe.filter(c =>
               !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
             log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+
             /* ── Pass 1: structure, both directions ── */
             const setups = [];
             for (let i = 0; i < cands.length; i += 10) {
@@ -689,12 +582,14 @@ jobs:
               await sleep(150);
             }
             log(`📐 Pass 1: ${setups.length} structures`);
+
             /* ── Pass 2: tape + score ── */
             const tapeCache = new Map();
             const getTape   = sym => {
               if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
               return tapeCache.get(sym);
             };
+
             const scoredPerSym  = new Map();
             const scoredAll     = [];
             const rejects       = {};
@@ -720,6 +615,7 @@ jobs:
             for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
             log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
             log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
+
             /* ── Rank by best side score ── */
             const bestPerSym = [...scoredPerSym.values()]
               .map(b => b.long && b.short
@@ -727,12 +623,14 @@ jobs:
                 : (b.long || b.short))
               .filter(Boolean)
               .sort((a, b) => b.score - a.score);
+
             log(`🏆 Top candidates (threshold ${C.minScore}):`);
             bestPerSym.slice(0, 10).forEach((r, i) => log(
               `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()} | score ${r.score.toFixed(1)} | ` +
               `tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
               `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
               `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
+
             const qualified = bestPerSym.filter(r => r.score >= C.minScore);
             const slots     = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
             if (slots === 0) {
@@ -745,29 +643,22 @@ jobs:
               await saveState(st);
               return 'none';
             }
-            /* ── ▶ NEW: 3-min prediction → wait → confirm (feeds final score) ── */
-            let selectedBase;
-            if (C.predEnabled) {
-              selectedBase = await predictAndConfirm(qualified, slots, scoredPerSym);
-              if (selectedBase.length === 0) {
-                log('🛑 No setup survived 3-min prediction / confirmation.');
-                await saveState(st);
-                return 'none';
-              }
-            } else {
-              selectedBase = qualified.slice(0, slots);
-            }
+
             /* ── Build Ideas: One-sided vs Hedge (Configurable) ── */
+            const selectedBase = qualified.slice(0, slots);
             const finalPicks   = [];
+
             for (const primary of selectedBase) {
               // Primary side
               finalPicks.push({ ...primary, flipped: false });
+
               // If Hedge enabled, also push opposite side
               if (C.enableHedge) {
                 const sym     = primary.symbol;
                 const bucket  = scoredPerSym.get(sym);
                 const oppSide = primary.side === 'long' ? 'short' : 'long';
                 const opp     = bucket?.[oppSide];
+
                 if (opp) {
                   finalPicks.push({ ...opp, flipped: false });
                 } else {
@@ -778,6 +669,7 @@ jobs:
                   const flipTp   = oppSide === 'long'
                     ? entry * (1 + (primary.rewardPct / 100))
                     : entry * (1 - (primary.rewardPct / 100));
+
                   finalPicks.push({
                     ...primary,
                     side:       oppSide,
@@ -786,11 +678,11 @@ jobs:
                     sideIncl:   100 - primary.sideIncl,
                     accelSide:  -primary.accelSide,
                     flipped:    true,
-                    pred:       null,   // ▶ NEW – prediction applies to the primary side only
                   });
                 }
               }
             }
+
             /* ── Build idea objects ── */
             const ts    = Date.now();
             const ideas = finalPicks.map((r, i) => {
@@ -828,7 +720,6 @@ jobs:
                 features: r.f
                   ? Object.fromEntries(Object.entries(r.f).map(([k, v]) => [k, +v.toFixed(2)]))
                   : {},
-                prediction: r.pred || null,   // ▶ NEW – 3-min prediction + confirmation record
                 pattern: {
                   impulse_pct:      +(r.setup?.impulsePct  ?? 0).toFixed(3),
                   impulse_atr:      +(r.setup?.impulseAtr  ?? 0).toFixed(2),
@@ -848,10 +739,10 @@ jobs:
                   `Hold: ${(r.setup?.holdAtr ?? 0).toFixed(2)} ATR, range ${(r.setup?.stabRangeAtr ?? 0).toFixed(2)} ATR, compression ${(r.setup?.compression ?? 0).toFixed(2)}`,
                   `Tape: ${(r.sideIncl ?? 0).toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${(r.accelSide ?? 0).toFixed(2)}`,
                   `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
-                  ...(r.pred ? [`3m prediction: ${r.pred.direction} (z ${r.pred.z}), predicted ${r.pred.exp_move_pct}% → realized ${r.pred.realized_pct}% | adj ${r.pred.pred_adj}/${r.pred.confirm_adj}`] : []),
                 ],
               };
             });
+
             const payload = {
               ts:   new Date(ts).toISOString(),
               mode: 'normal',
@@ -869,16 +760,20 @@ jobs:
               top_n: ideas.length,
               ideas,
             };
+
             log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
             log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''} (${i.confidence})`).join(', ')}`);
+
             const resp = await fetchT(PUSH_URL, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
               body: JSON.stringify(payload)
             }, 12000);
+
             const txt = await resp.text().catch(() => '');
             log('✅ Push response:', resp.status, txt.slice(0, 300));
             if (!resp.ok) { await saveState(st); return 'push_failed'; }
+
             if (PUSH_URL_V2) {
               await fetchT(PUSH_URL_V2, {
                 method: 'POST',
@@ -886,6 +781,7 @@ jobs:
                 body: JSON.stringify(payload)
               }, 12000).catch(() => {});
             }
+
             /* ── Update state ── */
             for (const idea of ideas) {
               st.open.push({
@@ -902,6 +798,7 @@ jobs:
               st.cooldown[idea.symbol_full] = ts;
             }
             await saveState(st);
+
             /* ── Configurable Live Position Check (Worker 2) ── */
             if (C.checkLivePositions) {
               log(`⏳ Starting live position check on Worker 2 (${C.checkPositionsWaitMs / 1000}s window)...`);
@@ -915,8 +812,10 @@ jobs:
             } else {
               log('⏭️ Skipping Worker 2 live position verification (CHECK_LIVE_POSITIONS is false).');
             }
+
             return 'pushed';
           }
+
           try {
             const outcome = await main();
             log(`🏁 Outcome: ${outcome}`);
