@@ -40,7 +40,7 @@ jobs:
       RR_TARGET:                  "3"
       MIN_TRADES_3M:              "25"
       KILL_SWITCH_ENABLED:        "true"
-      NO_SIGNAL_DELAY_MS:         "300000"
+      NO_SIGNAL_DELAY_MS:         "60000"
       SIGNAL_TTL_MIN:             "60"    # extreme trades need time for 3R
       # ── Entry mode ──
       ENTRY_MODE:                 "extreme_only"  # extreme_only | mixed
