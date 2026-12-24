@@ -763,37 +763,42 @@ jobs:
               await saveState(st);
               return 'none';
             }
-            /* ── Build Ideas: One-sided vs Hedge ── */
+            /* ── Build Ideas: primary + optional hedge ──
+               hedge off: primary only (unchanged behavior)
+               hedge on : primary + opposite side on the same coin:
+                 - real qualifying opposite setup if one exists
+                 - otherwise a mirror flip (same entry, same risk distance, same RR) */
             const selectedBase = qualified.slice(0, slots);
             const finalPicks   = [];
             for (const primary of selectedBase) {
               finalPicks.push({ ...primary, flipped: false });
-              if (C.enableHedge) {
-                const oppSide = primary.side === 'long' ? 'short' : 'long';
-                const opp     = scoredPerSym.get(primary.symbol)?.[oppSide];
-                const oppOk   = opp && (!C.extremeOnly || qualifies(opp));
-                if (oppOk) {
-                  finalPicks.push({ ...opp, flipped: false });
-                } else if (!C.extremeOnly) {
-                  // Mixed mode only: mirror flip (never used in extreme-only mode)
-                  const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
-                  const entry    = primary.entry;
-                  const flipStop = oppSide === 'long' ? entry * (1 - buffer) : entry * (1 + buffer);
-                  const flipTp   = oppSide === 'long'
-                    ? entry * (1 + (primary.rewardPct / 100))
-                    : entry * (1 - (primary.rewardPct / 100));
-                  finalPicks.push({
-                    ...primary,
-                    side:        oppSide,
-                    stop:        flipStop,
-                    tp:          flipTp,
-                    sideIncl:    100 - primary.sideIncl,
-                    accelSide:   -primary.accelSide,
-                    extreme:     false,
-                    extDistBps:  null,
-                    flipped:     true,
-                  });
-                }
+              if (!C.enableHedge) continue;
+
+              const oppSide = primary.side === 'long' ? 'short' : 'long';
+              const opp     = scoredPerSym.get(primary.symbol)?.[oppSide];
+              const oppOk   = opp && (!C.extremeOnly || qualifies(opp));
+
+              if (oppOk) {
+                finalPicks.push({ ...opp, flipped: false });
+              } else {
+                const isLongOpp = oppSide === 'long';
+                const entry     = primary.entry;
+                const riskPct   = primary.riskPct;
+                const riskAbs   = entry * riskPct / 100;
+                const rewardPct = riskPct * C.rrTarget;
+                finalPicks.push({
+                  ...primary,
+                  side:        oppSide,
+                  stop:        isLongOpp ? entry - riskAbs : entry + riskAbs,
+                  tp:          isLongOpp ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100),
+                  riskPct,
+                  rewardPct,
+                  sideIncl:    100 - primary.sideIncl,
+                  accelSide:   -primary.accelSide,
+                  extreme:     false,
+                  extDistBps:  null,
+                  flipped:     true,
+                });
               }
             }
             /* ── Build idea objects ── */
