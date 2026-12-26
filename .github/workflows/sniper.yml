@@ -122,6 +122,15 @@ jobs:
             impulse: 9, hold: 9, tight: 9, compression: 7, location: 8, proximity: 8,
             tilt: 15, accel: 10, absorption: 4, room: 4, tape: 3, extreme: 14
           };
+          /* ───────────────────────── BLACKLIST ───────────────────────── */
+          const BLACKLISTED_SYMBOLS = new Set([
+            'BTCUSDT',   // Bitcoin
+            'ETHUSDT',   // Ethereum
+            'SOLUSDT',   // Solana
+            'BNBUSDT',   // BNB
+            'DOGEUSDT',  // Dogecoin
+            'USDCUSDT',  // USDC
+          ]);
           /* ───────────────────────── HELPERS ───────────────────────── */
           const log   = (...a) => console.log('[gha]', ...a);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -557,6 +566,7 @@ jobs:
             const bin = C.binanceCheck ? await binanceSymbols() : null;
             return t.list
               .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
+              .filter(x => !BLACKLISTED_SYMBOLS.has(x.symbol))   // ← blacklist: BTC/ETH/SOL/BNB/DOGE/USDC never selected
               .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
               .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
               .sort((a, b) => b.turnover - a.turnover)
@@ -586,6 +596,7 @@ jobs:
             const now = Date.now();
             log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
                 `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
+            log(`🚫 Blacklisted symbols (${BLACKLISTED_SYMBOLS.size}): ${[...BLACKLISTED_SYMBOLS].join(', ')}`);
             const st  = await loadState();
             await resolveOpen(st, now);
             const live = stats(st.closed);
