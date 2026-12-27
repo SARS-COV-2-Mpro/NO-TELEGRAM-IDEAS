@@ -1,139 +1,202 @@
-0
-name: Ideas Pusher V8 (Score Based)
+name: Ideas Pusher v4 (Auto Long/Short · Scored Reversal Tilt · 60m Extreme Entry · RR 3:1 · Hedge + W2 Check)
 on:
   repository_dispatch:
     types: [run_X]
-  workflow_dispatch:
-    inputs:
-      resume_ack:
-        description: 'Pause token (only to resume live pushes)'
-        required: false
-        default: ''
+  workflow_dispatch: {}
 permissions:
-  contents: read
+  contents: write
+  actions: write
 concurrency:
-  group: ideas-v8
+  group: ideas-reversal-tilt-v4
   cancel-in-progress: false
 jobs:
   push:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
-      WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
-      PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
-      WORKER_PUSH_URL_V2: ${{ secrets.WORKER_PUSH_URL_V2 }}
-      POSITIONS_URL: ${{ secrets.POSITIONS_URL }}
-      GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
-      GIST_ID: ${{ secrets.GIST_ID }}
-      LIVE_RESUME_ACK: ${{ inputs.resume_ack }}
-      DRY_RUN: ${{ vars.DRY_RUN || 'true' }}
-      ACCOUNT_EQUITY_USD: ${{ vars.ACCOUNT_EQUITY_USD }}
-      MAX_NOTIONAL_USD: ${{ vars.MAX_NOTIONAL_USD || '300' }}
-      MIN_SCORE: ${{ vars.MIN_SCORE || '55' }}
-      BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
-      BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
+      # ── Worker & Dispatch ──
+      WORKER_URL:                 ${{ secrets.WORKER_URL }}
+      WORKER_URL_2:               ${{ secrets.WORKER_URL_2 }}
+      GITHUB_TOKEN:               ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY:          ${{ github.repository }}
+      # ── Push targets ──
+      WORKER_PUSH_URL:            ${{ secrets.WORKER_PUSH_URL }}
+      PUSH_TOKEN:                 ${{ secrets.PUSH_TOKEN }}
+      WORKER_PUSH_URL_V2:         ${{ secrets.WORKER_PUSH_URL_V2 }}
+      # ── State ──
+      GIST_TOKEN:                 ${{ secrets.GIST_TOKEN }}
+      GIST_ID:                    ${{ secrets.GIST_ID }}
+      # ── Feature Switches (Configurable) ──
+      ENABLE_HEDGE:               ${{ vars.ENABLE_HEDGE || 'true' }}
+      ENABLE_RUN_X:               ${{ vars.ENABLE_RUN_X || 'true' }}
+      CHECK_LIVE_POSITIONS:       ${{ vars.CHECK_LIVE_POSITIONS || 'true' }}
+      CHECK_POSITIONS_TIMEOUT_MS: "120000"
+      # ── Tuning ──
+      TOP_N:                      ${{ vars.TOP_N }}
+      NOTIONAL_USD:               ${{ vars.NOTIONAL_USD }}
+      BYBIT_PROXY:                "https://6uavkdheat.apps.bot-hosting.cloud"
+      BINANCE_PROXY:              "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
+      MIN_SCORE_THRESHOLD:        "65"
+      RR_TARGET:                  "3"
+      MIN_TRADES_3M:              "25"
+      KILL_SWITCH_ENABLED:        "true"
+      NO_SIGNAL_DELAY_MS:         "300000"
+      # ── 60m Best Entry (Extreme) ──
+      BEST_ENTRY_WINDOW_MIN:      "60"
+      BEST_ENTRY_TOLERANCE_BPS:   "30"
+      BEST_ENTRY_FORCE_QUALIFY:   "true"
+      BEST_ENTRY_MIN_SCORE:       "50"
     steps:
-      - uses: actions/setup-node@v4
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Run pusher
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -z "${WORKER_PUSH_URL:-}" || -z "${PUSH_TOKEN:-}" ]]; then
+            echo "[gha] Missing WORKER_PUSH_URL or PUSH_TOKEN"
+            exit 1
+          fi
           set +e
           node - <<'NODE'
           (async () => {
           'use strict';
           const crypto = require('crypto');
-          /* ═════ CONFIG ═════ */
-          const env = (k, d = '') => (process.env[k] ?? '').trim() || d;
-          const num = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
+          /* ───────────────────────── ENV / CONFIG ───────────────────────── */
+          const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
+          const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
+          const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
+          const UA            = 'gh-actions-sniper/4.0.0';
+          const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
+          const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
+          const PUSH_URL      = env('WORKER_PUSH_URL', '');
+          const PUSH_TOKEN    = env('PUSH_TOKEN', '');
+          const PUSH_URL_V2   = env('WORKER_PUSH_URL_V2', '');
+          const GIST_TOKEN    = env('GIST_TOKEN', '');
+          const GIST_ID       = env('GIST_ID', '');
+          const GH_TOKEN      = env('GITHUB_TOKEN', '');
+          const GH_REPO       = env('GITHUB_REPOSITORY', '');
+          const TOP_N         = num('TOP_N', 1);
+          const NOTIONAL      = num('NOTIONAL_USD', 300);
+          const WORKER_URL_2  = (process.env.WORKER_URL_2 || process.env.WORKER_URL || '').replace(/\/+$/, '');
           const C = {
-            dry: env('DRY_RUN', 'true').toLowerCase() !== 'false',
-            equity: num('ACCOUNT_EQUITY_USD', 0), maxNotional: num('MAX_NOTIONAL_USD', 300),
-            minScore: num('MIN_SCORE', 55),
-            universe: 100, rr: 3, cost: 0.12, minStop: 0.5, maxStop: 2.5, maxSpread: 0.2,
-            ttlMin: 5, riskPct: 0.5, streak: 6, dayLossR: 3, cooldownMin: 30,
-            shadowTop: 4, shadowRandom: 2,
+            enableHedge:          flag('ENABLE_HEDGE', true),
+            enableRunX:           flag('ENABLE_RUN_X', true),
+            checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
+            checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
+            universeSize:         num('UNIVERSE_SIZE', 60),
+            minTurnover:          num('MIN_TURNOVER_24H', 2000000),
+            binanceCheck:         flag('BINANCE_CROSSCHECK', true),
+            minTrades3m:          num('MIN_TRADES_3M', 25),
+            maxTapeAgeSec:        num('MAX_TAPE_AGE_SEC', 30),
+            rrTarget:             num('RR_TARGET', 3),
+            costPct:              num('COST_PCT', 0.12),
+            ttlMin:               num('SIGNAL_TTL_MIN', 30),
+            minScore:             num('MIN_SCORE_THRESHOLD', 65),
+            cooldownMin:          num('COOLDOWN_MIN', 25),
+            maxOpen:              num('MAX_OPEN_SIGNALS', 3),
+            killEnabled:          flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:        num('KILL_MIN_SAMPLE', 30),
+            noSignalDelayMs:      num('NO_SIGNAL_DELAY_MS', 300000),
+            bestWindowMin:        num('BEST_ENTRY_WINDOW_MIN', 60),
+            bestTolBps:           num('BEST_ENTRY_TOLERANCE_BPS', 30),
+            bestForce:            flag('BEST_ENTRY_FORCE_QUALIFY', true),
+            bestMinScore:         num('BEST_ENTRY_MIN_SCORE', 50),
+            /* ── Code B trade method params ── */
+            rr:         num('RR_TARGET', 3),
+            cost:       num('COST_PCT', 0.12),
+            minStop:    0.5,
+            maxStop:    2.5,
+            maxSpread:  0.2,
+            streak:     6,
+            dayLossR:   3,
           };
-          const LIFE = { sweep: 60, pullback: 120, compression: 60, retest: 90, extreme: 60 };
-          const TREND_W = { sweep: 0.35, pullback: 1, compression: 0.6, retest: 0.7, extreme: 0.35 };
-          const W = { flow: 22, trend: 18, room: 18, location: 16, exec: 12, absorb: 5, volume: 5, market: 4 };
-          const STATE = 'state_v8.json';
-          /* ═════ HELPERS ═════ */
-          const t0 = Date.now();
-          const log = (...a) => console.log(`[gha +${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...a);
-          const group = title => console.log(`::group::${title}`);
-          const endGroup = () => console.log('::endgroup::');
-          const skip = {};
-          const bump = k => { skip[k] = (skip[k] || 0) + 1; };
+          /* ── Code B strategy weights ── */
+          const LIFE     = { sweep: 60, pullback: 120, compression: 60, retest: 90, extreme: 60 };
+          const TREND_W  = { sweep: 0.35, pullback: 1, compression: 0.6, retest: 0.7, extreme: 0.35 };
+          const W        = { flow: 22, trend: 18, room: 18, location: 16, exec: 12, absorb: 5, volume: 5, market: 4 };
+          /* ───────────────────────── BLACKLIST ───────────────────────── */
+          const BLACKLISTED_SYMBOLS = new Set([
+            'BTCUSDT',
+            'ETHUSDT',
+            'SOLUSDT',
+            'BNBUSDT',
+            'DOGEUSDT',
+            'USDCUSDT',
+          ]);
+          /* ───────────────────────── HELPERS ───────────────────────── */
+          const log   = (...a) => console.log('[gha]', ...a);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
-          const ramp = (x, a, b) => clamp((x - a) / (b - a));
-          const sum = a => a.reduce((s, v) => s + v, 0);
-          const avg = a => a.length ? sum(a) / a.length : 0;
+          const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+          const ramp  = (x, a, b) => clamp((x - a) / (b - a));
+          const avg   = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+          const sum   = a => a.reduce((s, v) => s + v, 0);
+          const bucketLabel = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
           const decimals = x => { const s = String(+x); return s.includes('e-') ? +s.split('e-')[1] : (s.split('.')[1] || '').length; };
-          const http = (url, opts = {}, ms = 9000) => fetch(url, { ...opts, signal: AbortSignal.timeout(ms),
-            headers: { 'User-Agent': 'ideas-v8', ...(opts.headers || {}) } });
-          const auth = () => ({ Authorization: `Bearer ${env('PUSH_TOKEN')}` });
-          /* ═════ MARKET DATA (proxy first) ═════ */
-          const hosts = [env('BYBIT_PROXY').replace(/\/+$/, ''), 'https://api.bybit.com'].filter(Boolean);
-          const net = Object.fromEntries(hosts.map(h =>
-            [h, { name: h.includes('api.bybit.com') ? 'direct' : 'proxy', ok: 0, fail: 0, streak: 0, err: '' }]));
+          async function fetchT(url, opts = {}, ms = 9000) {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), ms);
+            try {
+              return await fetch(url, {
+                ...opts, signal: ac.signal,
+                headers: { 'User-Agent': UA, ...(opts.headers || {}) }
+              });
+            } finally { clearTimeout(timer); }
+          }
           async function bybit(path) {
-            const order = net[hosts[0]].streak >= 8 ? [...hosts].reverse() : hosts;
-            for (const base of order) {
-              const n = net[base];
+            for (const base of [BYBIT_PROXY, 'https://api.bybit.com'].filter(Boolean)) {
               try {
-                const r = await http(base + path);
-                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                const r = await fetchT(`${base}${path}`);
+                if (!r.ok) continue;
                 const j = await r.json();
-                if (j.retCode !== 0) throw new Error(`retCode ${j.retCode} ${j.retMsg}`);
-                n.ok++; n.streak = 0;
-                return j.result;
-              } catch (e) {
-                n.fail++; n.streak++; n.err = `${e.message} on ${path.split('?')[0]}`;
-              }
+                if (j?.retCode === 0) return j.result;
+              } catch {}
             }
             return null;
           }
+          async function binanceSymbols() {
+            for (const base of [BINANCE_PROXY, 'https://fapi.binance.com'].filter(Boolean)) {
+              try {
+                const r = await fetchT(`${base}/fapi/v1/exchangeInfo`);
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (Array.isArray(j?.symbols)) {
+                  const set = new Set(j.symbols
+                    .filter(s => s.quoteAsset === 'USDT' && s.status === 'TRADING')
+                    .map(s => s.symbol));
+                  if (set.size > 0) return set;
+                }
+              } catch {}
+            }
+            return null;
+          }
+          /* ── Code B klines (multi-interval, closed bars) ── */
           async function klines(sym, min, limit, range = '') {
             const r = await bybit(`/v5/market/kline?category=linear&symbol=${sym}&interval=${min}&limit=${limit}${range}`);
             if (!r?.list) return null;
             const now = Date.now();
             return r.list.map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }))
-              .filter(b => b.l > 0 && b.t + min * 60000 <= now).reverse();   // closed, oldest first
+              .filter(b => b.l > 0 && b.t + min * 60000 <= now).reverse();
           }
-          async function binanceSet() {
-            const sources = [['proxy', env('BINANCE_PROXY').replace(/\/+$/, '')], ['direct', 'https://fapi.binance.com']];
-            for (const [name, base] of sources) {
-              try {
-                const r = await http(`${base}/fapi/v1/exchangeInfo`);
-                if (!r.ok) throw new Error(`HTTP ${r.status}`);
-                const set = new Set((await r.json()).symbols.filter(s => s.status === 'TRADING').map(s => s.symbol));
-                if (!set.size) throw new Error('empty list');
-                log(`Binance list: ${set.size} symbols via ${name}`);
-                return set;
-              } catch (e) { log(`Binance ${name} failed: ${e.message}`); }
-            }
-            return null;
-          }
-          /* ═════ INDICATORS ═════ */
-          const ema = (a, p) => a.reduce((e, v) => e + (v - e) * 2 / (p + 1), a[0]);
-          const trs = b => b.slice(1).map((x, i) => Math.max(x.h - x.l, Math.abs(x.h - b[i].c), Math.abs(x.l - b[i].c)));
-          const atr = (b, n = 14) => avg(trs(b).slice(-n));
-          const trend = b => {
-            const c = b.map(x => x.c), a = atr(b);
-            return a > 0 ? clamp((ema(c, 20) - ema(c, 50)) / (0.5 * a), -1, 1) : 0;
-          };
-          const pivots = (b, high) => b.flatMap((x, i) => {
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — INDICATORS
+          ═══════════════════════════════════════════════════════════════ */
+          const ema      = (a, p) => a.reduce((e, v) => e + (v - e) * 2 / (p + 1), a[0]);
+          const trs      = b => b.slice(1).map((x, i) => Math.max(x.h - x.l, Math.abs(x.h - b[i].c), Math.abs(x.l - b[i].c)));
+          const atr      = (b, n = 14) => avg(trs(b).slice(-n));
+          const trend    = b => { const c = b.map(x => x.c), a = atr(b); return a > 0 ? clamp((ema(c, 20) - ema(c, 50)) / (0.5 * a), -1, 1) : 0; };
+          const pivots   = (b, high) => b.flatMap((x, i) => {
             if (i < 2 || i > b.length - 3) return [];
             const v = high ? x.h : x.l;
             return [-2, -1, 1, 2].every(d => high ? b[i + d].h < v : b[i + d].l > v) ? [v] : [];
           });
-          /* ═════ STRATEGIES: entry, stop, reference level, setup quality 0..1 ═════ */
-          const worst = (s, b) => s > 0 ? Math.min(...b.map(x => x.l)) : Math.max(...b.map(x => x.h));
-          const best = (s, b) => s > 0 ? Math.max(...b.map(x => x.h)) : Math.min(...b.map(x => x.l));
+          const worst    = (s, b) => s > 0 ? Math.min(...b.map(x => x.l)) : Math.max(...b.map(x => x.h));
+          const best     = (s, b) => s > 0 ? Math.max(...b.map(x => x.h)) : Math.min(...b.map(x => x.l));
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — STRATEGIES
+          ═══════════════════════════════════════════════════════════════ */
           const STRATS = {
             sweep(s, c) {
               const level = worst(s, c.b5.slice(-45, -5)), ext = worst(s, c.b5.slice(-5));
@@ -196,14 +259,18 @@ jobs:
               return { entry: c.last, stop: ref - s * c.buf, ref, q };
             },
           };
-          /* ═════ SCORING ═════ */
-          function share(trades, sec, minSpan, s) {   // own-side notional share, null if not covered
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — SCORING
+          ═══════════════════════════════════════════════════════════════ */
+          function share(trades, sec, minSpan, s) {
             const now = Date.now();
             if (now - trades[0].t < minSpan * 1000) return null;
             const w = trades.filter(t => t.t >= now - sec * 1000);
             if (w.length < 10) return null;
             return sum(w.filter(t => t.buy === (s > 0)).map(t => t.n)) / sum(w.map(t => t.n));
           }
+          const rejects = {};
+          const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
           function score(s, name, c, hist) {
             const g = STRATS[name](s, c), entry = g.entry;
             const dist = s * (entry - g.stop);
@@ -218,18 +285,18 @@ jobs:
             const room = opp.length ? Math.min(...opp.map(p => Math.abs(p - entry))) / risk : C.rr + 1;
             const reach = ramp(C.rr * riskPct / (c.atr5Pct * Math.sqrt(LIFE[name] / 5)), 2.5, 1);
             const chase = s * (c.last - c.b1.at(-4).c) / c.atr1;
-            const move = s * (c.last - c.b1.at(-2).o) / c.atr1;
+            const move  = s * (c.last - c.b1.at(-2).o) / c.atr1;
             const f = {
-              flow: flows.length ? ramp(avg(flows), 0.42, 0.62) : 0.3,
-              trend: clamp(0.5 + 0.5 * TREND_W[name] * s * (0.6 * c.t60 + 0.4 * c.t15)),
-              room: 0.6 * ramp(room, 0.8, C.rr) + 0.4 * reach,
+              flow:     flows.length ? ramp(avg(flows), 0.42, 0.62) : 0.3,
+              trend:    clamp(0.5 + 0.5 * TREND_W[name] * s * (0.6 * c.t60 + 0.4 * c.t15)),
+              room:     0.6 * ramp(room, 0.8, C.rr) + 0.4 * reach,
               location: 0.6 * ramp(Math.abs(entry - g.ref) / c.atr5, 2, 0.2) + 0.4 * ramp(chase, 2.5, 0.3),
-              exec: 0.35 * ramp(c.spread, 0.15, 0.02) + 0.25 * ramp(Math.log10(c.depth + 1), 4, 6)
-                  + 0.15 * c.binance + 0.25 * ramp(C.cost / riskPct, 0.25, 0.05),
-              absorb: 0.6 * ramp(s > 0 ? c.bidN / c.askN : c.askN / c.bidN, 0.8, 1.4)
-                    + 0.4 * (f60 !== null && f60 < 0.45 && move > -0.3 ? 1 : 0),
-              volume: ramp(c.vol, 0.7, 2),
-              market: c.btc === null ? 0.5 : ramp(s * c.btc, -0.4, 0.4),
+              exec:     0.35 * ramp(c.spread, 0.15, 0.02) + 0.25 * ramp(Math.log10(c.depth + 1), 4, 6)
+                      + 0.15 * c.binance + 0.25 * ramp(C.cost / riskPct, 0.25, 0.05),
+              absorb:   0.6 * ramp(s > 0 ? c.bidN / c.askN : c.askN / c.bidN, 0.8, 1.4)
+                      + 0.4 * (f60 !== null && f60 < 0.45 && move > -0.3 ? 1 : 0),
+              volume:   ramp(c.vol, 0.7, 2),
+              market:   c.btc === null ? 0.5 : ramp(s * c.btc, -0.4, 0.4),
             };
             const context = sum(Object.keys(W).map(k => W[k] * clamp(f[k])));
             const penalty = (f60 === null ? 0 : 15 * ramp(f60, 0.45, 0.25)) + 8 * ramp(chase, 2, 4);
@@ -238,8 +305,12 @@ jobs:
             const total = context * (0.4 + 0.6 * clamp(g.q)) - penalty + learned;
             if (!Number.isFinite(total)) { bump('setup: score not a number'); return null; }
             return { symbol: c.sym, strategy: name, side, dir: s, entry, stop: entry - s * risk, riskPct,
-                     last: c.last, room, setup: g.q, context, penalty, learned, score: total, features: f };
+                     last: c.last, room, setup: g.q, context, penalty, learned, score: total, features: f,
+                     extremeRef: g.ref, extreme: name === 'extreme' };
           }
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — ANALYZE
+          ═══════════════════════════════════════════════════════════════ */
           async function analyze(u, btc, bin, hist) {
             const [b1, b5, b15, b60, tape, book] = await Promise.all([
               klines(u.symbol, 1, 90), klines(u.symbol, 5, 200),
@@ -252,7 +323,8 @@ jobs:
               trades: tape?.list?.length, book: book?.b?.length && book?.a?.length,
             }).filter(([, ok]) => !ok).map(([k]) => k);
             if (missing.length) { bump(`coin: missing ${missing.join('+')}`); return []; }
-            const trades = tape.list.map(t => ({ t: +t.time, p: +t.price, n: +t.price * +t.size, buy: t.side === 'Buy' }))
+            const trades = tape.list
+              .map(t => ({ t: +t.time, p: +t.price, n: +t.price * +t.size, buy: t.side === 'Buy' }))
               .sort((a, b) => a.t - b.t);
             const newest = trades.at(-1);
             if (Date.now() - newest.t > 30000) { bump('coin: last trade over 30s old'); return []; }
@@ -276,24 +348,9 @@ jobs:
             };
             return [1, -1].flatMap(s => Object.keys(STRATS).map(n => score(s, n, c, hist))).filter(Boolean);
           }
-          /* ═════ STATE (fail closed) ═════ */
-          const gistUrl = `https://api.github.com/gists/${env('GIST_ID')}`;
-          const gistHdr = { Authorization: `Bearer ${env('GIST_TOKEN')}`, Accept: 'application/vnd.github+json' };
-          async function loadState() {
-            const r = await http(gistUrl, { headers: gistHdr });
-            if (!r.ok) throw new Error(`state load ${r.status}`);
-            const file = (await r.json()).files?.[STATE];
-            if (file?.truncated) throw new Error('state truncated');
-            return { open: [], closed: [], cooldown: {}, pause: null, resumedAt: 0, ...JSON.parse(file?.content || '{}') };
-          }
-          async function saveState(st) {
-            st.closed = st.closed.slice(-2000);
-            for (const [k, t] of Object.entries(st.cooldown)) if (Date.now() - t > 86400000) delete st.cooldown[k];
-            const r = await http(gistUrl, { method: 'PATCH', headers: gistHdr,
-              body: JSON.stringify({ files: { [STATE]: { content: JSON.stringify(st) } } }) }, 12000);
-            if (!r.ok) throw new Error(`state save ${r.status}`);
-          }
-          /* ═════ SIMULATION (conservative) ═════ */
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — SIMULATE (position resolution)
+          ═══════════════════════════════════════════════════════════════ */
           function simulate(o, bars) {
             const L = o.dir > 0, expiry = o.at + C.ttlMin * 60000;
             let exitAt = null, last = o.entry;
@@ -317,21 +374,10 @@ jobs:
             if (Date.now() < exitAt + 60000) return null;
             return done('timeout', o.dir * (last - o.entry) / Math.abs(o.entry - o.stop));
           }
-          async function resolveOpen(st) {
-            const still = [];
-            for (let i = 0; i < st.open.length; i += 8) {
-              await Promise.all(st.open.slice(i, i + 8).map(async o => {
-                const bars = await klines(o.symbol, 1, 200, `&start=${o.at}&end=${o.at + 200 * 60000}`);
-                const res = bars?.length ? simulate(o, bars) : null;
-                if (res) st.closed.push(res);
-                else if (bars?.length || Date.now() - o.at < 86400000) still.push(o);
-              }));
-            }
-            st.open = still;
-            st.closed.sort((a, b) => a.closedAt - b.closedAt);
-          }
-          /* ═════ ORDER ═════ */
-          async function buildOrder(r, mult) {
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — BUILD ORDER
+          ═══════════════════════════════════════════════════════════════ */
+          async function buildOrder(r) {
             const no = why => { log(`  rejected ${r.symbol} ${r.side} ${r.strategy}: ${why}`); return null; };
             const [info, tick24] = await Promise.all([
               bybit(`/v5/market/instruments-info?category=linear&symbol=${r.symbol}`),
@@ -346,241 +392,518 @@ jobs:
             const snap = (x, fn, eps = 0) => +(fn(x / tick + eps) * tick).toFixed(decimals(tick));
             const L = r.dir > 0;
             const entry = L ? snap(r.entry, Math.floor, 1e-9) : snap(r.entry, Math.ceil, -1e-9);
-            const stop = L ? snap(r.stop, Math.floor, 1e-9) : snap(r.stop, Math.ceil, -1e-9);
-            const risk = Math.abs(entry - stop);
-            const tp = snap(entry + r.dir * C.rr * risk, Math.round);
+            const stop  = L ? snap(r.stop,  Math.floor, 1e-9) : snap(r.stop,  Math.ceil, -1e-9);
+            const risk  = Math.abs(entry - stop);
+            const tp    = snap(entry + r.dir * C.rr * risk, Math.round);
             if (!(risk >= tick && tp > 0)) return no('invalid stop or target after rounding');
-            const riskPct = risk / entry * 100;
-            const notional = Math.min(C.equity * C.riskPct * mult / riskPct, C.maxNotional);
+            const riskPct  = risk / entry * 100;
+            const notional = Math.min(NOTIONAL, C.maxNotional || NOTIONAL);
             const qty = +(Math.floor(notional / entry / step + 1e-9) * step).toFixed(decimals(step));
             if (!(qty > 0) || qty < +it.lotSizeFilter.minOrderQty
                 || qty * entry < +(it.lotSizeFilter.minNotionalValue || 0))
               return no(`size below exchange minimum (notional $${notional.toFixed(2)})`);
-            return { entry, stop, tp, qty, riskPct, notional: qty * entry, accountRisk: qty * risk / C.equity * 100 };
+            return { entry, stop, tp, qty, riskPct, notional: qty * entry };
           }
-          async function exchangeBusy() {   // unreadable = busy
+          /* ───────────────────────── WORKER 2 POSITION CHECKER & DISPATCH TRIGGER ───────────────────────── */
+          async function triggerRunX(reason = 'worker2_positions_not_opened') {
+            if (!C.enableRunX) {
+              log(`ℹ️ [Config] run_X trigger disabled by ENABLE_RUN_X (reason: ${reason})`);
+              return false;
+            }
+            const repo  = process.env.GITHUB_REPOSITORY;
+            const token = process.env.GITHUB_TOKEN || process.env.GIST_TOKEN;
+            if (!repo || !token) {
+              log(`⚠️ Cannot dispatch run_X: GITHUB_REPOSITORY or GITHUB_TOKEN missing.`);
+              return false;
+            }
+            log(`🔄 Immediately triggering repository_dispatch 'run_X' on ${repo} (reason: ${reason})...`);
             try {
-              const r = await http(env('POSITIONS_URL'), { headers: auth() });
-              const d = await r.json();
-              const list = Array.isArray(d) ? d : d.positions ?? d.data ?? d.result?.list ?? d.open_positions;
-              if (!r.ok || !Array.isArray(list)) {
-                log(`Positions unreadable (HTTP ${r.status}), treating as busy`);
-                return true;
-              }
-              const open = list.filter(p => Math.abs(+(p.size ?? p.positionAmt ?? p.qty ?? 0)) > 0);
-              log(`Exchange open positions: ${open.length} ${open.map(p => p.symbol).join(' ')}`);
-              return open.length > 0;
-            } catch (e) {
-              log(`Positions check failed (${e.message}), treating as busy`);
-              return true;
+              const res = await fetchT(
+                `https://api.github.com/repos/${repo}/dispatches`,
+                {
+                  method: 'POST',
+                  headers: {
+                    'Authorization':  `Bearer ${token}`,
+                    'Accept':         'application/vnd.github+json',
+                    'Content-Type':   'application/json',
+                    'User-Agent':     UA
+                  },
+                  body: JSON.stringify({ event_type: 'run_X' })
+                },
+                12000
+              );
+              log(`✅ Dispatch response status: ${res.status} ${res.ok || res.status === 204 ? '✅ Triggered' : '❌ Failed'}`);
+              return res.ok || res.status === 204;
+            } catch (err) {
+              log('❌ Dispatch error:', err?.message || err);
+              return false;
             }
           }
-          const record = (r, o, live) => {
-            const entry = o?.entry ?? r.entry, stop = o?.stop ?? r.stop;
-            return { id: crypto.randomUUID(), symbol: r.symbol, side: r.side, dir: r.dir, strategy: r.strategy,
-              entry, stop, tp: o?.tp ?? entry + r.dir * C.rr * Math.abs(entry - stop),
-              costR: C.cost / (o?.riskPct ?? r.riskPct), score: +r.score.toFixed(1),
-              life: LIFE[r.strategy], at: Date.now(), live };
-          };
-          /* ═════ LOG FORMATTING ═════ */
-          const stats = a => {
-            if (!a.length) return 'no resolved trades yet';
-            const f = a.filter(t => t.result !== 'unfilled');
-            const count = k => a.filter(t => t.result === k).length;
-            const wr = f.length ? (100 * f.filter(t => t.r > 0).length / f.length).toFixed(0) : '0';
-            return `filled=${f.length} win=${count('win')} loss=${count('loss')} timeout=${count('timeout')} ` +
-              `unfilled=${count('unfilled')} profitable=${wr}% avgR=${avg(f.map(t => t.r)).toFixed(2)} ` +
-              `totalR=${sum(f.map(t => t.r)).toFixed(2)}`;
-          };
-          const describe = r => `${r.symbol} ${r.side.toUpperCase()} ${r.strategy} score=${r.score.toFixed(1)} ` +
-            `setup=${r.setup.toFixed(2)} context=${r.context.toFixed(0)} penalty=${r.penalty.toFixed(0)} ` +
-            `learned=${r.learned.toFixed(1)} entry=${+r.entry.toPrecision(7)} stop=${+r.stop.toPrecision(7)} ` +
-            `(${r.riskPct.toFixed(2)}%) room=${r.room.toFixed(1)}R`;
-          /* ═════ MAIN ═════ */
+          async function checkWorker2Positions(targetPicks, maxWaitMs = 120000) {
+            if (!targetPicks || targetPicks.length === 0) {
+              log('ℹ️ No ideas sent to verify. Skipping Worker 2 check.');
+              return true;
+            }
+            if (!WORKER_URL_2) {
+              log('⚠️ WORKER_URL_2 not configured! Cannot check live positions.');
+              return false;
+            }
+            const targets = targetPicks.map(p => ({
+              symbolFull: (p.symbol_full || p.symbol || '').toUpperCase(),
+              base:       (p.symbol      || '').toUpperCase(),
+              side:       (p.side        || '').toLowerCase()
+            }));
+            log(`⏱️ Checking live positions on Worker 2 (${WORKER_URL_2}) for ${maxWaitMs / 1000}s...`);
+            log(`🎯 Targets to verify (${targets.length}):`,
+              targets.map(t => `${t.symbolFull} (${t.side})`).join(', '));
+            const startTime = Date.now();
+            const pollInterval = 10000;
+            const candidateEndpoints = [
+              `${WORKER_URL_2}/json`,
+              `${WORKER_URL_2}/positions`,
+              `${WORKER_URL_2}/api/positions`,
+              `${WORKER_URL_2}/pnl`
+            ];
+            while (Date.now() - startTime < maxWaitMs) {
+              const elapsedSec = Math.round((Date.now() - startTime) / 1000);
+              let rawPosList = null;
+              for (const ep of candidateEndpoints) {
+                try {
+                  const res = await fetchT(ep, {
+                    headers: {
+                      'User-Agent': UA,
+                      ...(PUSH_TOKEN ? { 'Authorization': `Bearer ${PUSH_TOKEN}` } : {})
+                    }
+                  }, 8000);
+                  if (!res.ok) continue;
+                  const data = await res.json();
+                  const list = Array.isArray(data)
+                    ? data
+                    : (data?.positions || data?.data || data?.items ||
+                       data?.result?.list || data?.open_positions || null);
+                  if (Array.isArray(list)) { rawPosList = list; break; }
+                } catch (e) {}
+              }
+              if (rawPosList) {
+                const openPositions = rawPosList.filter(p => {
+                  const size   = Math.abs(Number(p.size ?? p.positionAmt ?? p.qty ?? p.positionValue ?? 0));
+                  const status = String(p.status ?? p.state ?? '').toLowerCase();
+                  return size > 0 || status === 'open' || status === 'active' || status === 'filled';
+                });
+                const matched = new Set();
+                for (const tgt of targets) {
+                  const key      = `${tgt.symbolFull}|${tgt.side}`;
+                  const isOpened = openPositions.some(p => {
+                    const sym = String(p.symbol || p.symbol_full || p.symbolFull || '').toUpperCase();
+                    if (!(sym === tgt.symbolFull || sym === tgt.base || sym.startsWith(tgt.base))) return false;
+                    const amt      = Number(p.positionAmt || p.size || 0);
+                    const rawSide  = String(p.side || p.positionSide || (amt > 0 ? 'long' : amt < 0 ? 'short' : '')).toLowerCase();
+                    const normSide = rawSide === 'buy' ? 'long' : rawSide === 'sell' ? 'short' : rawSide;
+                    return normSide === tgt.side;
+                  });
+                  if (isOpened) matched.add(key);
+                }
+                log(`🔍 [${elapsedSec}s] Worker 2 open positions: ${openPositions.length} | ` +
+                    `Verified: ${matched.size}/${targets.length} ` +
+                    `(${Array.from(matched).join(', ') || 'none yet'})`);
+                if (matched.size >= targets.length) return true;
+              } else {
+                log(`🔍 [${elapsedSec}s] Waiting for Worker 2 live positions response...`);
+              }
+              const remaining = maxWaitMs - (Date.now() - startTime);
+              if (remaining <= 0) break;
+              await sleep(Math.min(pollInterval, remaining));
+            }
+            return false;
+          }
+          /* ───────────────────────── STATE (Gist) ───────────────────────── */
+          async function loadState() {
+            if (!GIST_TOKEN || !GIST_ID) return { cooldown: {}, open: [], closed: [], persist: false };
+            try {
+              const r = await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' }
+              });
+              if (!r.ok) throw new Error(`gist GET ${r.status}`);
+              const g = await r.json();
+              const s = JSON.parse(g.files?.['state.json']?.content || '{}');
+              return { cooldown: s.cooldown || {}, open: s.open || [], closed: s.closed || [], persist: true };
+            } catch (e) {
+              log('⚠️ State load failed, running without persistence:', e?.message || e);
+              return { cooldown: {}, open: [], closed: [], persist: false };
+            }
+          }
+          async function saveState(st) {
+            if (!GIST_TOKEN || !GIST_ID || !st.persist) return;
+            const now = Date.now();
+            for (const k of Object.keys(st.cooldown)) if (now - st.cooldown[k] > 86400000) delete st.cooldown[k];
+            const body = { cooldown: st.cooldown, open: st.open, closed: st.closed.slice(-500) };
+            try {
+              await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, 'Content-Type': 'application/json',
+                           Accept: 'application/vnd.github+json' },
+                body: JSON.stringify({ files: { 'state.json': { content: JSON.stringify(body) } } })
+              }, 10000);
+            } catch (e) { log('⚠️ State save failed:', e?.message || e); }
+          }
+          function stats(closed) {
+            const n       = closed.length;
+            const wins    = closed.filter(c => c.result === 'win').length;
+            const losses  = closed.filter(c => c.result === 'loss').length;
+            const avgR    = n ? closed.reduce((a, c) => a + c.r, 0) / n : 0;
+            return { n, wins, losses, timeouts: n - wins - losses,
+                     wr: n ? (wins / n) * 100 : 0, avgR };
+          }
+          function bucketStats(closed) {
+            const m = {};
+            for (const c of closed) {
+              if (c.score == null) continue;
+              const k = bucketLabel(c.score);
+              m[k] = m[k] || { n: 0, w: 0, r: 0 };
+              m[k].n++; if (c.result === 'win') m[k].w++; m[k].r += c.r;
+            }
+            return Object.entries(m).map(([k, v]) =>
+              `${k}: n${v.n} WR ${(v.w / v.n * 100).toFixed(0)}% avgR ${(v.r / v.n).toFixed(2)}`);
+          }
+          function stratStats(closed) {
+            return Object.keys(STRATS).map(n => {
+              const s = stats(closed.filter(c => c.strategy === n));
+              return `${n}: n${s.n} WR ${s.wr.toFixed(0)}% avgR ${s.avgR.toFixed(2)}`;
+            });
+          }
+          /* ═══════════════════════════════════════════════════════════════
+             CODE B TRADE METHOD — RESOLVE OPEN (using simulate)
+          ═══════════════════════════════════════════════════════════════ */
+          async function resolveOpen(st) {
+            const still = [];
+            for (let i = 0; i < st.open.length; i += 8) {
+              await Promise.all(st.open.slice(i, i + 8).map(async o => {
+                const bars = await klines(o.symbol_full || o.symbol, 1, 200,
+                  `&start=${o.at || o.opened_at}&end=${(o.at || o.opened_at) + 200 * 60000}`);
+                const res = bars?.length ? simulate(o, bars) : null;
+                if (res) st.closed.push(res);
+                else if (bars?.length || Date.now() - (o.at || o.opened_at) < 86400000) still.push(o);
+              }));
+            }
+            st.open = still;
+            st.closed.sort((a, b) => (a.closedAt || 0) - (b.closedAt || 0));
+          }
+          /* ───────────────────────── UNIVERSE ───────────────────────── */
+          async function fetchUniverse() {
+            const t = await bybit('/v5/market/tickers?category=linear');
+            if (!Array.isArray(t?.list)) return [];
+            const bin = C.binanceCheck ? await binanceSymbols() : null;
+            return t.list
+              .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
+              .filter(x => !BLACKLISTED_SYMBOLS.has(x.symbol))
+              .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
+              .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
+              .sort((a, b) => b.turnover - a.turnover)
+              .slice(0, C.universeSize);
+          }
+          async function dispatchNextRun() {
+            if (!C.enableRunX) {
+              log('ℹ️ Next run dispatch skipped (ENABLE_RUN_X is disabled).');
+              return;
+            }
+            const token = GIST_TOKEN || GH_TOKEN;
+            if (!GH_REPO || !token) return log('⚠️ Cannot dispatch next run: repo/token missing');
+            try {
+              const r = await fetchT(`https://api.github.com/repos/${GH_REPO}/dispatches`, {
+                method: 'POST',
+                headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
+                           'Content-Type': 'application/json' },
+                body: JSON.stringify({ event_type: 'run_X' })
+              }, 10000);
+              log(r.status === 204 ? '🚀 Next run_X dispatched.' : `⚠️ Dispatch status ${r.status}`);
+            } catch (e) { log('❌ Dispatch error:', e?.message || e); }
+          }
+          /* ═══════════════════════════════════════════════════════════════
+             MAIN
+          ═══════════════════════════════════════════════════════════════ */
           async function main() {
-            group('Configuration');
-            log(`mode=${C.dry ? 'DRY RUN' : 'LIVE'} floor=${C.minScore} universe=${C.universe} RR=${C.rr}`);
-            log(`equity=$${C.equity} maxNotional=$${C.maxNotional} stop=${C.minStop}-${C.maxStop}% maxSpread=${C.maxSpread}%`);
-            for (const k of ['WORKER_PUSH_URL', 'PUSH_TOKEN', 'GIST_TOKEN', 'GIST_ID', 'POSITIONS_URL', 'WORKER_PUSH_URL_V2'])
-              log(`${k}: ${env(k) ? 'set' : 'not set'}`);
-            endGroup();
-            for (const k of ['WORKER_PUSH_URL', 'PUSH_TOKEN', 'GIST_TOKEN', 'GIST_ID'])
-              if (!env(k)) throw new Error(`missing ${k}`);
-            if (!C.dry && !(C.equity > 0 && env('POSITIONS_URL')))
-              throw new Error('live needs ACCOUNT_EQUITY_USD and POSITIONS_URL');
-
-            group('State and resolved trades');
+            const now = Date.now();
+            log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
+                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
+            log(`🚫 Blacklisted symbols (${BLACKLISTED_SYMBOLS.size}): ${[...BLACKLISTED_SYMBOLS].join(', ')}`);
             const st = await loadState();
-            log(`Loaded: open=${st.open.length} (live=${st.open.filter(o => o.live).length}) closed=${st.closed.length}`);
-            const before = st.closed.length;
             await resolveOpen(st);
-            const fresh = st.closed.slice(before);
-            log(`Resolved this run: ${fresh.length}, still open: ${st.open.length}`);
-            for (const t of fresh)
-              log(`  ${t.live ? 'LIVE  ' : 'shadow'} ${t.symbol} ${t.side} ${t.strategy} score=${t.score} ${t.result} R=${t.r}`);
-            endGroup();
-
-            /* Performance report */
+            const live = stats(st.closed);
+            log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% | ` +
+                `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
+            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
+            for (const line of stratStats(st.closed)) log(`   by strategy ${line}`);
+            if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
+              log(`🧯 KILL SWITCH: negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
+              await saveState(st);
+              return 'killed';
+            }
+            const universe = await fetchUniverse();
+            const openSyms = new Set(st.open.map(o => o.symbol_full || o.symbol));
+            const cdMs     = C.cooldownMin * 60000;
+            const cands    = universe.filter(c =>
+              !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
+            log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+            /* ── Build hist from closed trades (Code B style) ── */
             const filled = st.closed.filter(t => t.result !== 'unfilled');
-            const live = filled.filter(t => t.live);
-            group('Performance (all resolved trades)');
-            log(`LIVE: ${stats(st.closed.filter(t => t.live))}`);
-            log(`ALL: ${stats(st.closed)}`);
-            for (const [lo, hi] of [[-99, 45], [45, 55], [55, 65], [65, 999]])
-              log(`score ${lo}..${hi}: ${stats(st.closed.filter(t => t.score >= lo && t.score < hi))}`);
-            for (const n of Object.keys(STRATS)) log(`${n}: ${stats(st.closed.filter(t => t.strategy === n))}`);
-            endGroup();
-
             const hist = {};
             for (const t of filled) {
               const h = hist[`${t.strategy}|${t.side}`] ||= { n: 0, r: 0 };
-              h.n++; h.r += t.r;
+              h.n++; h.r += (t.r || 0);
             }
-            /* Circuit breakers */
-            const trailing = a => { let n = 0; for (let i = a.length - 1; i >= 0 && a[i].r < 0; i--) n++; return n; };
-            if (st.pause && env('LIVE_RESUME_ACK').toUpperCase() === st.pause.token) {
-              st.pause = null; st.resumedAt = Date.now();
-              log('Pause cleared by resume_ack');
-            }
-            const since = live.filter(t => t.closedAt > st.resumedAt);
-            if (!st.pause && (trailing(since) >= C.streak || (since.length >= 30 && avg(since.map(t => t.r)) < 0)))
-              st.pause = { token: crypto.randomBytes(3).toString('hex').toUpperCase() };
-            const today = new Date().setUTCHours(0, 0, 0, 0);
-            const dayR = sum(live.filter(t => t.at >= today).map(t => t.r));
-            log(`Risk: lossStreak=${trailing(live)}/${C.streak} todayR=${dayR.toFixed(2)} (limit -${C.dayLossR}) ` +
-              `paused=${st.pause ? `YES, resume_ack=${st.pause.token}` : 'no'}`);
-
-            /* Scan */
-            group('Market scan');
-            const tickers = await bybit('/v5/market/tickers?category=linear');
-            if (!tickers?.list)
-              throw new Error(`tickers unavailable: ${Object.values(net).map(n => `${n.name}: ${n.err}`).join(' | ')}`);
-            const top = tickers.list
-              .filter(x => x.symbol.endsWith('USDT') && +x.turnover24h > 0)
-              .sort((a, b) => b.turnover24h - a.turnover24h).slice(0, C.universe);
-            const universe = top.filter(x => Date.now() - (st.cooldown[x.symbol] || 0) >= C.cooldownMin * 60000);
+            /* ── Fetch BTC market context ── */
             const btcBars = await klines('BTCUSDT', 5, 10);
             const btc = btcBars?.length >= 4 ? (btcBars.at(-1).c / btcBars.at(-4).c - 1) * 100 : null;
-            log(`Coins: ${universe.length} to scan, ${top.length - universe.length} on cooldown. ` +
-              `BTC 15m: ${btc === null ? 'n/a' : btc.toFixed(2) + '%'}`);
-            const bin = await binanceSet();
+            log(`📈 BTC 15m: ${btc === null ? 'n/a' : btc.toFixed(2) + '%'}`);
+            /* ── Fetch Binance list once ── */
+            const bin = await binanceSymbols();
+            /* ── Scan: Code B analyze() on each candidate ── */
             const ranked = [];
-            for (let i = 0; i < universe.length; i += 8) {
-              const batch = await Promise.all(universe.slice(i, i + 8)
-                .map(u => analyze(u, btc, bin, hist)
-                  .catch(e => { bump('coin: error'); log(u.symbol, e.message); return []; })));
+            for (let i = 0; i < cands.length; i += 8) {
+              const batch = await Promise.all(cands.slice(i, i + 8)
+                .map(u => analyze(u, btc, bin, hist).catch(e => { bump('coin: error'); log(u.symbol, e?.message || e); return []; })));
               ranked.push(...batch.flat());
-              log(`Scanned ${Math.min(i + 8, universe.length)}/${universe.length}, candidates=${ranked.length}`);
+              log(`🔍 Scanned ${Math.min(i + 8, cands.length)}/${cands.length}, candidates=${ranked.length}`);
               await sleep(250);
             }
-            endGroup();
-
-            group('Data health and skips');
-            for (const n of Object.values(net))
-              log(`Bybit ${n.name}: ok=${n.ok} fail=${n.fail}${n.err ? ` lastError="${n.err}"` : ''}`);
-            for (const [k, v] of Object.entries(skip).sort((a, b) => b[1] - a[1])) log(`${k}: ${v}`);
-            endGroup();
-
+            log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
             ranked.sort((a, b) => b.score - a.score);
-            const passing = ranked.filter(x => x.score >= C.minScore);
-            log(`Candidates: ${ranked.length}, at or above floor ${C.minScore}: ${passing.length}`);
-            ranked.slice(0, 10).forEach((r, i) => {
-              log(`#${i + 1} ${describe(r)}`);
-              if (i < 3) log('     ' + Object.entries(r.features)
-                .map(([k, v]) => `${k}=${(100 * clamp(v)).toFixed(0)}`).join(' '));
-            });
-
-            /* Shadows: top ranks plus random ones, so all score ranges get tested */
-            const seen = new Set(st.open.map(o => o.symbol));
-            const addShadows = () => {
-              const start = st.open.length;
-              const add = (list, max) => {
-                let n = 0;
-                for (const r of list) {
-                  if (n >= max || st.open.length >= 80) break;
-                  if (seen.has(r.symbol)) continue;
-                  seen.add(r.symbol); st.open.push(record(r, null, false)); n++;
+            const hist2 = {};
+            for (const r of ranked) { const k = bucketLabel(r.score); hist2[k] = (hist2[k] || 0) + 1; }
+            log(`📊 Scored ${ranked.length} | distribution: ${JSON.stringify(hist2)}`);
+            log(`🏆 Top candidates (threshold ${C.minScore}, extreme floor ${C.bestMinScore}):`);
+            ranked.slice(0, 10).forEach((r, i) => log(
+              `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()} [${r.strategy}]${r.extreme ? ' ⚡EXTREME' : ''} | ` +
+              `score ${r.score.toFixed(1)} | setup ${r.setup.toFixed(2)} | context ${r.context.toFixed(0)} | ` +
+              `penalty ${r.penalty.toFixed(0)} | learned ${r.learned.toFixed(1)} | ` +
+              `room ${r.room.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
+            /* ── Dedup: best score per symbol (prefer extreme) ── */
+            const scoredPerSym = new Map();
+            for (const r of ranked) {
+              const prev = scoredPerSym.get(r.symbol);
+              if (!prev || r.score > prev.score || (r.extreme && !prev.extreme)) scoredPerSym.set(r.symbol, r);
+            }
+            const qualified = [...scoredPerSym.values()]
+              .filter(r => r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore))
+              .sort((a, b) => (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
+            const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
+            if (slots === 0) {
+              log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
+              await saveState(st);
+              return 'busy';
+            }
+            if (qualified.length === 0) {
+              log(`🛑 No setup ≥ ${C.minScore} (or extreme ≥ ${C.bestMinScore}). Best: ${ranked[0] ? ranked[0].score.toFixed(1) : 'n/a'}`);
+              await saveState(st);
+              return 'none';
+            }
+            /* ── Build Ideas: One-sided vs Hedge ── */
+            const selectedBase = qualified.slice(0, slots);
+            const finalPicks   = [];
+            for (const primary of selectedBase) {
+              finalPicks.push({ ...primary, flipped: false });
+              if (C.enableHedge) {
+                /* Look for opposite-side scored result for the same symbol */
+                const oppSide = primary.side === 'long' ? 'short' : 'long';
+                const oppDir  = -primary.dir;
+                const opp = ranked.find(r => r.symbol === primary.symbol && r.side === oppSide);
+                if (opp) {
+                  finalPicks.push({ ...opp, flipped: false });
+                } else {
+                  /* Mirror flip */
+                  const risk   = Math.abs(primary.entry - primary.stop);
+                  const flipStop = oppSide === 'long'
+                    ? primary.entry - risk
+                    : primary.entry + risk;
+                  const flipTp = oppSide === 'long'
+                    ? primary.entry + C.rr * risk
+                    : primary.entry - C.rr * risk;
+                  finalPicks.push({
+                    ...primary,
+                    side:      oppSide,
+                    dir:       oppDir,
+                    stop:      flipStop,
+                    tp:        flipTp,
+                    extreme:   false,
+                    flipped:   true,
+                  });
                 }
-              };
-              add(ranked, C.shadowTop);
-              add(ranked.map(r => [Math.random(), r]).sort((a, b) => a[0] - b[0]).map(x => x[1]), C.shadowRandom);
-              log(`Shadow trades added: ${st.open.slice(start).map(o => `${o.symbol}(${o.score})`).join(' ') || 'none'}`);
-            };
-            /* Live selection */
-            let blocked = C.dry ? 'dry_run' : st.pause ? 'paused' : dayR <= -C.dayLossR ? 'daily_loss_limit'
-              : st.open.some(o => o.live) ? 'live_trade_still_open'
-              : await exchangeBusy() ? 'exchange_busy' : null;
-            let pick, order;
-            if (!blocked) {
-              const mult = [1, 0.8, 0.6, 0.4, 0.2][Math.min(trailing(live), 4)];
-              log(`Selecting order, risk multiplier ${mult}`);
-              for (const r of passing.slice(0, 10)) {
-                order = await buildOrder(r, mult);
-                if (order) { pick = r; break; }
               }
-              if (!pick) blocked = passing.length ? 'no_executable_candidate' : 'none_above_floor';
             }
-            if (blocked) {
-              if (blocked === 'dry_run')
-                log(passing[0] ? `Dry run top pick: ${describe(passing[0])}` : 'Dry run: nothing above the floor');
-              addShadows();
+            /* ── Validate orders via buildOrder (Code B method) ── */
+            const ts = Date.now();
+            const ideas = [];
+            const openRecords = [];
+            for (let i = 0; i < finalPicks.length; i++) {
+              const r = finalPicks[i];
+              const order = await buildOrder(r);
+              if (!order) continue;
+              const tpBps = Math.round(r.riskPct * C.rr * 100);
+              const slBps = Math.round(r.riskPct * 100);
+              const isExtreme = r.extreme || r.strategy === 'extreme';
+              ideas.push({
+                idea_id:         crypto.randomUUID(),
+                client_order_id: `${r.side}_${r.symbol.toLowerCase()}_${ts.toString().slice(-8)}_${i}`,
+                symbol:          r.symbol.replace(/USDT$/, ''),
+                symbol_full:     r.symbol,
+                quote:           'USDT',
+                side:            r.side,
+                rank:            i + 1,
+                strategy:        r.strategy,
+                entry_policy:    isExtreme ? 'best_entry_60m_extreme'
+                                 : (C.enableHedge ? 'reversal_tilt_scored_hedge' : 'reversal_tilt_scored'),
+                entry_type:      'limit',
+                activation:      'on_fill',
+                entry_mid:       order.entry,
+                entry_limit:     order.entry,
+                tp_abs:          order.tp,
+                sl_abs:          order.stop,
+                tp_bps:          tpBps,
+                sl_bps:          slBps,
+                rrr:             +(tpBps / Math.max(slBps, 1)).toFixed(2),
+                ttl_sec:         C.ttlMin * 60,
+                size_bps:        50,
+                notional_usd:    NOTIONAL,
+                qty:             order.qty,
+                confidence:      Math.round(r.score),
+                p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null,
+                regime:          isExtreme ? `extreme_${C.bestWindowMin}m_reversal`
+                                 : (C.enableHedge ? 'reversal_accumulation_hedge' : 'reversal_accumulation'),
+                calib_key:       `side:${r.side}|strategy:${r.strategy}`,
+                flipped:         r.flipped || false,
+                best_entry_extreme: isExtreme,
+                score_breakdown: { setup: +r.setup.toFixed(2), context: +r.context.toFixed(2),
+                                   penalty: +r.penalty.toFixed(2), learned: +r.learned.toFixed(2) },
+                features: r.features
+                  ? Object.fromEntries(Object.entries(r.features).map(([k, v]) => [k, +v.toFixed(2)]))
+                  : {},
+                pattern: {
+                  strategy:         r.strategy,
+                  setup_quality:    +r.setup.toFixed(3),
+                  room_r:           +r.room.toFixed(2),
+                  risk_pct:         +r.riskPct.toFixed(2),
+                },
+                reasons_text: [
+                  `Strategy: ${r.strategy} | Side: ${r.side.toUpperCase()}${isExtreme ? ' ⚡EXTREME' : ''}`,
+                  `Score: ${r.score.toFixed(1)} | Setup: ${r.setup.toFixed(2)} | Context: ${r.context.toFixed(0)} | Penalty: ${r.penalty.toFixed(0)} | Learned: ${r.learned.toFixed(1)}`,
+                  `Room: ${r.room.toFixed(1)}R | Risk: ${r.riskPct.toFixed(2)}% | ${C.rr}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
+                  `Entry: ${order.entry} | Stop: ${order.stop} | TP: ${order.tp} | Qty: ${order.qty}`,
+                ],
+              });
+              openRecords.push({
+                id:          crypto.randomUUID(),
+                symbol_full: r.symbol,
+                symbol:      r.symbol,
+                side:        r.side,
+                dir:         r.dir,
+                strategy:    r.strategy,
+                entry:       order.entry,
+                stop:        order.stop,
+                tp:          order.tp,
+                costR:       C.cost / r.riskPct,
+                score:       Math.round(r.score),
+                extreme:     isExtreme,
+                life:        LIFE[r.strategy] || C.ttlMin,
+                at:          ts,
+                opened_at:   ts,
+                expires_at:  ts + C.ttlMin * 60000,
+              });
+            }
+            if (ideas.length === 0) {
+              log(`🛑 All candidates rejected by buildOrder.`);
               await saveState(st);
-              log(`State saved. No order sent: ${blocked}`);
-              return blocked;
+              return 'none';
             }
-            const rec = record(pick, order, true);
-            st.open.push(rec);
-            seen.add(pick.symbol);
-            st.cooldown[pick.symbol] = rec.at;
-            addShadows();
-            await saveState(st);   // recorded BEFORE push
-            log(`ORDER ${pick.symbol} ${pick.side} ${pick.strategy} entry=${order.entry} stop=${order.stop} ` +
-              `tp=${order.tp} qty=${order.qty} notional=$${order.notional.toFixed(2)} ` +
-              `accountRisk=${order.accountRisk.toFixed(3)}%`);
-            const idea = {
-              idea_id: rec.id,
-              client_order_id: `v8${pick.side[0]}_${pick.symbol.toLowerCase()}_${rec.at.toString(36)}`,
-              symbol: pick.symbol.replace(/USDT$/, ''), symbol_full: pick.symbol, quote: 'USDT',
-              side: pick.side, rank: 1, strategy: pick.strategy,
-              entry_type: 'limit', entry_mode: 'limit', activation: 'on_fill',
-              entry_limit: order.entry, entry_mid: order.entry, tp_abs: order.tp, sl_abs: order.stop,
-              tp_bps: Math.round(order.riskPct * C.rr * 100), sl_bps: Math.round(order.riskPct * 100), rrr: C.rr,
-              qty: order.qty, notional_usd: +order.notional.toFixed(2),
-              risk_pct_account: +order.accountRisk.toFixed(3),
-              entry_expires_at: rec.at + C.ttlMin * 60000,
-              ttl_sec: rec.life * 60, position_ttl_sec: rec.life * 60,
-              confidence: Math.round(clamp(pick.score, 0, 100)), features: pick.features,
+            const payload = {
+              ts:   new Date(ts).toISOString(),
+              mode: 'normal',
+              source: 'external_pusher',
+              meta: {
+                origin:           'github_actions',
+                strategy:         C.enableHedge ? 'reversal-tilt-v4-extreme-hedge' : 'reversal-tilt-v4-extreme-directional',
+                exchange:         'bybit_linear',
+                direction_policy: C.enableHedge ? 'auto_long_short_hedge' : 'auto_directional_single',
+                rr_target:        C.rrTarget,
+                min_score:        C.minScore,
+                best_entry: {
+                  window_min:     C.bestWindowMin,
+                  tolerance_bps:  C.bestTolBps,
+                  force_qualify:  C.bestForce,
+                  min_score:      C.bestMinScore,
+                },
+                live_record:      { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
+                ideas_count:      ideas.length,
+              },
+              top_n: ideas.length,
+              ideas,
             };
-            const body = JSON.stringify({ ts: new Date(rec.at).toISOString(), mode: 'normal', source: 'external_pusher',
-              meta: { origin: 'github_actions', strategy: 'score-v8', ideas_count: 1 }, top_n: 1, ideas: [idea] });
-            const post = url => http(url, { method: 'POST', body,
-              headers: { 'Content-Type': 'application/json', ...auth() } }, 12000);
-            let resp;
-            try { resp = await post(env('WORKER_PUSH_URL')); }
-            catch (e) { log(`Push outcome unknown: ${e.message}. Trade kept in state.`); return 'push_unknown'; }
-            log(`Push response ${resp.status}: ${(await resp.text().catch(() => '')).slice(0, 300)}`);
-            if (resp.status >= 400 && resp.status < 500 && resp.status !== 408) {
-              st.open = st.open.filter(o => o.id !== rec.id);
-              await saveState(st);
-              return 'push_rejected';
+            log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
+            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}[${i.strategy}]${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence})`).join(', ')}`);
+            const resp = await fetchT(PUSH_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+              body: JSON.stringify(payload)
+            }, 12000);
+            const txt = await resp.text().catch(() => '');
+            log('✅ Push response:', resp.status, txt.slice(0, 300));
+            if (!resp.ok) { await saveState(st); return 'push_failed'; }
+            if (PUSH_URL_V2) {
+              await fetchT(PUSH_URL_V2, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+                body: JSON.stringify(payload)
+              }, 12000).catch(() => {});
             }
-            if (!resp.ok) return 'push_unknown';
-            if (env('WORKER_PUSH_URL_V2'))
-              await post(env('WORKER_PUSH_URL_V2'))
-                .then(r => log(`Worker V2 response ${r.status}`))
-                .catch(e => log(`Worker V2 failed: ${e.message}`));
+            /* ── Update state ── */
+            for (const rec of openRecords) {
+              st.open.push(rec);
+              st.cooldown[rec.symbol_full] = ts;
+            }
+            await saveState(st);
+            /* ── Configurable Live Position Check (Worker 2) ── */
+            if (C.checkLivePositions) {
+              log(`⏳ Starting live position check on Worker 2 (${C.checkPositionsWaitMs / 1000}s window)...`);
+              const posOk = await checkWorker2Positions(ideas, C.checkPositionsWaitMs);
+              if (posOk) {
+                log('🎉 SUCCESS: Worker 2 confirmed open positions for all sent ideas.');
+              } else {
+                log('❌ FAILED: Worker 2 did NOT open all sent positions within time window!');
+                await triggerRunX('worker2_positions_missing');
+              }
+            } else {
+              log('⏭️ Skipping Worker 2 live position verification (CHECK_LIVE_POSITIONS is false).');
+            }
             return 'pushed';
           }
-          try { log('Outcome:', await main()); }
-          catch (e) { log('ERROR:', e.stack || e.message); process.exitCode = 1; }
+          try {
+            const outcome = await main();
+            log(`🏁 Outcome: ${outcome}`);
+            if (outcome === 'none') {
+              await sleep(C.noSignalDelayMs);
+              await dispatchNextRun();
+            }
+          } catch (e) {
+            log('❌ Execution error:', e?.message || e);
+            await triggerRunX('pusher_exception_dispatch');
+            process.exitCode = 1;
+          }
           })();
           NODE
-          code=$?
+          EXIT_CODE=$?
           set -e
-          if [[ $code -ne 0 ]]; then
-            echo "[gha] Script failed (exit $code), sending empty fallback"
-            curl -sS --max-time 12 -X POST "${WORKER_PUSH_URL}" \
-              -H "Content-Type: application/json" -H "Authorization: Bearer ${PUSH_TOKEN}" \
-              --data-raw '{"mode":"normal","source":"external_pusher","meta":{"reason":"fallback_node_error"},"top_n":0,"ideas":[]}' || true
-            exit $code
+          if [[ $EXIT_CODE -ne 0 ]]; then
+            echo "[gha] Node exited $EXIT_CODE — sending fallback empty payload"
+            raw_push_url="$(printf '%s' "${WORKER_PUSH_URL}" | tr -d '\r\n')"
+            health_url="$(printf '%s' "${raw_push_url}" | sed -E 's#/signals/push(\?.*)?$#/health#')"
+            curl -g -sS -o /dev/null -w "[gha] health: %{http_code}\n" \
+              -H "Authorization: Bearer ${PUSH_TOKEN}" --max-time 8 "${health_url}" || true
+            now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+            payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error"},"top_n":0,"ideas":[]}'
+            mkdir -p /tmp && : > /tmp/push_resp.txt
+            http_code=$(curl -g -sS -o /tmp/push_resp.txt -w "%{http_code}" -X POST \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${PUSH_TOKEN}" \
+              --data-raw "${payload}" --max-time 12 "${raw_push_url}" || true)
+            echo "[gha] fallback push: ${http_code} $(head -c 200 /tmp/push_resp.txt || true)"
+            exit 0
           fi
