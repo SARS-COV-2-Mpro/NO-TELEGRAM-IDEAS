@@ -10,8 +10,7 @@ on:
         required: false
         default: ''
         type: string
-  # schedule:
-  #   - cron: '*/5 * * * *'
+
 
 permissions:
   contents: read
