@@ -1008,7 +1008,6 @@ jobs:
             let blocked = C.dry ? 'dry_run'
               : st.risk.pause ? 'paused'
               : st.risk.dayR <= -C.dayLossR ? 'daily_loss_limit'
-              : slots === 0 ? 'busy'
               : qualified.length === 0 ? 'none' : null;
 
             const picks = [];
