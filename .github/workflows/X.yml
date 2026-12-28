@@ -3,8 +3,6 @@ name: Ideas Pusher V8.3 (Updated X · Compact Learning Whiteboard)
 on:
   repository_dispatch:
     types: [run_X]
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       resume_ack:
