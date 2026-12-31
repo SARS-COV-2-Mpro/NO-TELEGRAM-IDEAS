@@ -1,11 +1,11 @@
-name: Ideas Pusher V8.3 (Whiteboard State · Live Worker Send · Multi-Strategy)
+name: Ideas Pusher V9 (Whiteboard Learner · Champion/Challenger · Wilson-LB)
 on:
   repository_dispatch:
     types: [run_X]
   workflow_dispatch:
     inputs:
       resume_ack:
-        description: 'Pause token (only to resume live pushes)'
+        description: 'Unused in V9 (kept for compatibility)'
         required: false
         default: ''
 permissions:
@@ -30,13 +30,12 @@ jobs:
       WORKER_PUSH_URL_V2:         ${{ secrets.WORKER_PUSH_URL_V2 }}
       GIST_TOKEN:                 ${{ secrets.GIST_TOKEN }}
       GIST_ID:                    ${{ secrets.GIST_ID }}
-      LIVE_RESUME_ACK:            ${{ inputs.resume_ack }}
       DRY_RUN:                    ${{ vars.DRY_RUN || 'false' }}
+      TRADING_ENABLED:            ${{ vars.TRADING_ENABLED || 'true' }}
       ENABLE_HEDGE:               ${{ vars.ENABLE_HEDGE || 'false' }}
       ENABLE_RUN_X:               ${{ vars.ENABLE_RUN_X || 'true' }}
       CHECK_LIVE_POSITIONS:       ${{ vars.CHECK_LIVE_POSITIONS || 'true' }}
       CHECK_POSITIONS_TIMEOUT_MS: "120000"
-      NO_SIGNAL_DELAY_MS:         ${{ vars.NO_SIGNAL_DELAY_MS || '180000' }}
       TOP_N:                      ${{ vars.TOP_N || '1' }}
       NOTIONAL_USD:               ${{ vars.NOTIONAL_USD || '300' }}
       ACCOUNT_EQUITY_USD:         ${{ vars.ACCOUNT_EQUITY_USD }}
@@ -69,10 +68,13 @@ jobs:
           (async () => {
           'use strict';
           const crypto = require('crypto');
+
+          /* ───────────── env helpers ───────────── */
           const env  = (k, d = '') => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1', 'true', 'yes', 'on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
-          const UA           = 'gh-actions-v8.3/whiteboard';
+
+          const UA           = 'gh-actions-v9.0/whiteboard-learner';
           const PUSH_URL     = env('WORKER_PUSH_URL');
           const PUSH_TOKEN   = env('PUSH_TOKEN');
           const PUSH_URL_V2  = env('WORKER_PUSH_URL_V2');
@@ -82,14 +84,20 @@ jobs:
           const GH_TOKEN     = env('GITHUB_TOKEN');
           const GH_PAT       = env('GH_DISPATCH_TOKEN');
           const GH_REPO      = env('GITHUB_REPOSITORY');
+          // Same gist file as V8 → V8 state is migrated automatically.
           const STATE_FILE   = 'state_v8.json';
+
+          // GitHub returns at most 1 MiB of file content through the API.
+          // The whiteboard is kept at one third of that.
+          const GIST_READ_LIMIT = 1024 * 1024;
+          const MAX_BYTES       = Math.floor(GIST_READ_LIMIT / 3); // 349,525 bytes
+
           const C = {
-            dry:             false, // FORCED: never pause on dry_run
+            tradingEnabled:  flag('TRADING_ENABLED', true),   // kill switch: false = learn only, no live sends
             enableHedge:     flag('ENABLE_HEDGE', false),
             enableRunX:      flag('ENABLE_RUN_X', true),
             checkPositions:  flag('CHECK_LIVE_POSITIONS', true),
             checkWaitMs:     num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
-            noSignalDelayMs: num('NO_SIGNAL_DELAY_MS', 180000),
             topN:            num('TOP_N', 1),
             notionalUsd:     num('NOTIONAL_USD', 300),
             equity:          num('ACCOUNT_EQUITY_USD', 0),
@@ -111,16 +119,26 @@ jobs:
             bestForce:       flag('BEST_ENTRY_FORCE_QUALIFY', true),
             bestMinScore:    num('BEST_ENTRY_MIN_SCORE', 54),
             minSetup:        0.25,
-            maxOpenLive:     3,
             maxOpenTotal:    24,
-            rollingMemN:     120,
-            streak:          6,
-            dayLossR:        4,
-            cooldownMin:     25,
             shadowTop:       3,
             shadowRandom:    2,
             symbolMode:      env('SYMBOL_MODE', 'blacklist').toLowerCase(),
+            // ── learner ──
+            recentMax:       300,    // compact resolved candidates kept (FIFO)
+            cooldownMax:     30,
+            historyMax:      5,
+            varMem:          300,    // decay memory for variable statistics
+            skMem:           120,    // decay memory per strategy|side
+            evalMin:         20,     // groups needed before a challenger can be judged
+            evalMax:         60,     // undecided challenger is dropped after this many groups
+            promoteMargin:   0.02,   // challenger Wilson-LB must beat champion by this
+            avgRSlack:       0.02,   // and its avgR may not fall more than this
+            mMin: 0.4, mMax: 2.2,    // bounds for feature multipliers
+            penMin: 0, penMax: 2.5,  // bounds for penalty multiplier
+            stepD: 0.15,             // how strongly Cohen's d nudges a proposal
+            stepExplore: 0.2,        // random exploration size
           };
+
           const SYMBOL_SET = new Set(
             env('SYMBOL_LIST', 'BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,DOGEUSDT,USDCUSDT')
               .split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
@@ -129,8 +147,13 @@ jobs:
           const TREND_W = { sweep: 0.35, pullback: 1.0, compression: 0.6, retest: 0.7, extreme: 0.35 };
           const BUCKETS = ['<48', '48..58', '58..68', '68+'];
           const W = { setup: 28, flow: 18, trend: 14, room: 14, location: 10, exec: 8, absorb: 3, volume: 3, market: 2 };
+          const FEAT  = Object.keys(W);                                        // 9 scored components
+          const XKEYS = ['comp', 'accel', 'riskPct', 'extDist', 'chase', 'flowAvg']; // diagnostic variables
+          const VKEYS = [...FEAT, ...XKEYS];
+
+          /* ───────────── utilities ───────────── */
           const t0 = Date.now();
-          const log = (...a) => console.log(`[gha +${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...a);
+          const log  = (...a) => console.log(`[gha +${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...a);
           const warn = msg => console.log(`::warning::${msg}`);
           const group = title => console.log(`::group::${title}`);
           const endGroup = () => console.log('::endgroup::');
@@ -141,13 +164,21 @@ jobs:
           const ramp = (x, a, b) => clamp((x - a) / (b - a));
           const sum = a => a.reduce((s, v) => s + v, 0);
           const avg = a => a.length ? sum(a) / a.length : 0;
+          const tail = (a, n) => (n > 0 ? a.slice(-n) : []);
+          const shuffle = a => a.map(x => [Math.random(), x]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
           const bucketOf = s => s >= 68 ? '68+' : s >= 58 ? '58..68' : s >= 48 ? '48..58' : '<48';
           const decimals = x => { const s = String(+x); return s.includes('e-') ? +s.split('e-')[1] : (s.split('.')[1] || '').length; };
+          const rN = (x, d) => Number.isFinite(x) ? +x.toFixed(d) : 0;
+          const r1 = x => rN(x, 1), r3 = x => rN(x, 3);
+          const pct = (a, b) => b ? (100 * a / b).toFixed(1) : '0.0';
+          const utcDay = () => new Date().setUTCHours(0, 0, 0, 0);
           const http = (url, opts = {}, ms = 9000) => fetch(url, {
             ...opts, signal: AbortSignal.timeout(ms),
             headers: { 'User-Agent': UA, ...(opts.headers || {}) }
           });
           const auth = () => ({ Authorization: `Bearer ${PUSH_TOKEN}` });
+
+          /* ───────────── Bybit / Binance ───────────── */
           const hosts = [env('BYBIT_PROXY').replace(/\/+$/, ''), 'https://api.bybit.com'].filter(Boolean);
           const net = Object.fromEntries(hosts.map(h =>
             [h, { name: h.includes('api.bybit.com') ? 'direct' : 'proxy', ok: 0, fail: 0, streak: 0, err: '' }]));
@@ -192,6 +223,8 @@ jobs:
             }
             return null;
           }
+
+          /* ───────────── indicators ───────────── */
           const ema = (a, p) => a.reduce((e, v) => e + (v - e) * 2 / (p + 1), a[0]);
           const trs = b => b.slice(1).map((x, i) => Math.max(x.h - x.l, Math.abs(x.h - b[i].c), Math.abs(x.l - b[i].c)));
           const atr = (b, n = 14) => avg(trs(b).slice(-n));
@@ -206,6 +239,8 @@ jobs:
           });
           const worst = (s, b) => s > 0 ? Math.min(...b.map(x => x.l)) : Math.max(...b.map(x => x.h));
           const best  = (s, b) => s > 0 ? Math.max(...b.map(x => x.h)) : Math.min(...b.map(x => x.l));
+
+          /* ───────────── strategies ───────────── */
           const STRATS = {
             sweep(s, c) {
               const level = worst(s, c.b5.slice(-45, -5)), ext = worst(s, c.b5.slice(-5));
@@ -267,6 +302,7 @@ jobs:
               return { entry: c.last, stop: ref - s * c.buf, ref, q, age };
             },
           };
+
           function share(trades, sec, minSpan, s) {
             const now = Date.now();
             if (now - trades[0].t < minSpan * 1000) return null;
@@ -274,7 +310,9 @@ jobs:
             if (w.length < 10) return null;
             return sum(w.filter(t => t.buy === (s > 0)).map(t => t.n)) / sum(w.map(t => t.n));
           }
-          function score(s, name, c, learnedMap) {
+
+          /* ───────────── scoring (uses champion config) ───────────── */
+          function score(s, name, c, ctx) {
             const g = STRATS[name](s, c), entry = g.entry;
             if (g.q < C.minSetup) { bump('setup: below min quality'); return null; }
             const dist = s * (entry - g.stop);
@@ -289,12 +327,14 @@ jobs:
             const room = opp.length ? Math.min(...opp.map(p => Math.abs(p - entry))) / risk : C.rr + 1;
             if (room < C.minRoomR) { bump('setup: room < 1R'); return null; }
             const flows = [f60, f180].filter(v => v !== null);
+            const flowAvg = flows.length ? avg(flows) : 0.5;
+            const accelRaw = f60 !== null && f180 !== null ? f60 - f180 : 0;
             const reach = ramp(C.rr * riskPct / (c.atr5Pct * Math.sqrt(LIFE[name] / 5)), 2.5, 1);
             const chase = s * (c.last - c.b1.at(-4).c) / c.atr1;
-            const move = s * (c.last - c.b1.at(-2).o) / c.atr1;
+            const move  = s * (c.last - c.b1.at(-2).o) / c.atr1;
             const f = {
               setup:    clamp(g.q),
-              flow:     flows.length ? ramp(avg(flows), 0.42, 0.62) : 0.35,
+              flow:     flows.length ? ramp(flowAvg, 0.42, 0.62) : 0.35,
               trend:    clamp(0.5 + 0.5 * TREND_W[name] * s * (0.6 * c.t60 + 0.4 * c.t15)),
               room:     0.6 * ramp(room, 1.0, C.rr) + 0.4 * reach,
               location: 0.6 * ramp(Math.abs(entry - g.ref) / c.atr5, 2, 0.2) + 0.4 * ramp(chase, 2.5, 0.3),
@@ -305,30 +345,37 @@ jobs:
               volume:   ramp(c.vol, 0.7, 2),
               market:   c.btc === null ? 0.5 : ramp(s * c.btc, -0.4, 0.4),
             };
-            const parts = Object.fromEntries(Object.keys(W).map(k => [k, W[k] * clamp(f[k])]));
+            const cfg = ctx.cfg;
+            const parts = Object.fromEntries(FEAT.map(k => [k, W[k] * (cfg.m[k] ?? 1) * clamp(f[k])]));
             const base = sum(Object.values(parts));
             const context = base - parts.setup;
-            const penalty = (f60 === null ? 0 : 12 * ramp(f60, 0.45, 0.25)) + 8 * ramp(chase, 2, 4);
-            const h = learnedMap[`${name}|${side}`] || { n: 0, r: 0 };
+            const penRaw = (f60 === null ? 0 : 12 * ramp(f60, 0.45, 0.25)) + 8 * ramp(chase, 2, 4);
+            const penalty = cfg.penMul * penRaw;
+            const h = ctx.sk[`${name}|${side}`] || { n: 0, r: 0 };
             const learned = 25 * clamp(h.r / (h.n + 40), -0.5, 0.5);
             const total = base - penalty + learned;
             if (!Number.isFinite(total)) return null;
-            const extWin = c.b1.slice(-C.bestWindowMin);
-            const extremeRef = worst(s, extWin);
+            const extremeRef = worst(s, c.b1.slice(-C.bestWindowMin));
             const extDistBps = s * (entry - extremeRef) > 0 ? Math.abs(entry - extremeRef) / extremeRef * 10000 : 9999;
             const isExtreme = g.q >= C.minSetup && (extDistBps <= C.bestTolBps || (name === 'extreme' && extDistBps <= 50));
             return {
               symbol: c.sym, strategy: name, side, dir: s, entry, stop: entry - s * risk, riskPct,
-              last: c.last, room, setup: g.q, context, penalty, learned, score: total, features: f, parts,
-              extremeRef, extDistBps: extDistBps < 9999 ? extDistBps : null, extreme: isExtreme,
-              sideIncl: flows.length ? avg(flows) * 100 : 50,
-              accel: f60 !== null && f180 !== null ? (f60 - f180) * 100 : 0,
+              last: c.last, room, setup: g.q, context, penalty, penRaw, learned, score: total,
+              features: f, parts, extremeRef,
+              extDistBps: extDistBps < 9999 ? extDistBps : null, extreme: isExtreme,
+              sideIncl: flowAvg * 100, accel: accelRaw * 100,
               comp: c.comp, tapeN: c.trades.length,
               tapeSpan: Math.round((Date.now() - c.trades[0].t) / 1000),
               flipped: false,
+              x: {
+                comp: c.comp, accel: accelRaw, riskPct,
+                extDist: Math.min(extDistBps < 9999 ? extDistBps : 200, 200),
+                chase, flowAvg,
+              },
             };
           }
-          async function analyze(u, btc, bin, learnedMap) {
+
+          async function analyze(u, btc, bin, ctx) {
             const [b1, b5, b15, b60, tape, book] = await Promise.all([
               klines(u.symbol, 1, 90), klines(u.symbol, 5, 200),
               klines(u.symbol, 15, 100), klines(u.symbol, 60, 100),
@@ -364,195 +411,350 @@ jobs:
               support: htfFrames.flatMap(b => pivots(b, false)),
               btc, binance: bin ? (bin.has(u.symbol) ? 1 : 0) : 0.5,
             };
-            return [1, -1].flatMap(s => Object.keys(STRATS).map(n => score(s, n, c, learnedMap))).filter(Boolean);
+            return [1, -1].flatMap(s => Object.keys(STRATS).map(n => score(s, n, c, ctx))).filter(Boolean);
           }
-          const newCounter = () => ({ n: 0, r: 0, p: 0, w: 0, l: 0, t: 0, u: 0 });
-          function createWhiteboard(canWrite = false) {
+
+          /* ───────────── whiteboard primitives ───────────── */
+          const cnt = () => ({ n: 0, w: 0, l: 0, t: 0, u: 0, r: 0 });
+          const normCnt = c => ({
+            n: +c?.n || 0, w: +c?.w || 0, l: +c?.l || 0, t: +c?.t || 0, u: +c?.u || 0, r: +c?.r || 0,
+          });
+          function addRes(c, res, rv) {
+            if (res === 'unfilled') { c.u++; return; }
+            c.n++;
+            c.r = +(c.r + rv).toFixed(3);
+            if (res === 'win') c.w++;
+            else if (res === 'loss') c.l++;
+            else c.t++;
+          }
+          function decayCnt(c, mem) {
+            if (c.n < mem) return;
+            const f = (mem - 1) / c.n;
+            for (const k of ['n', 'w', 'l', 't', 'r']) c[k] = +(c[k] * f).toFixed(3);
+          }
+          // a = [n, sum, sumSq] of a variable's values
+          function addStat(a, v, mem) {
+            if (a[0] >= mem) { const f = (mem - 1) / a[0]; a[0] *= f; a[1] *= f; a[2] *= f; }
+            a[0] += 1; a[1] += v; a[2] += v * v;
+            for (let i = 0; i < 3; i++) a[i] = +a[i].toFixed(4);
+          }
+          // Cohen's d between win and loss samples of one variable
+          function cohen(w, l) {
+            if (!w || !l || w[0] < 5 || l[0] < 5) return null;
+            const mw = w[1] / w[0], ml = l[1] / l[0];
+            const vw = Math.max(w[2] / w[0] - mw * mw, 0), vl = Math.max(l[2] / l[0] - ml * ml, 0);
+            return (mw - ml) / Math.sqrt((vw + vl) / 2 + 1e-9);
+          }
+          // Wilson lower bound on a win rate
+          function wilsonLB(w, n, z = 1.96) {
+            if (!n) return 0;
+            const p = w / n, z2 = z * z;
+            return (p + z2 / (2 * n) - z * Math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n);
+          }
+          const normM = src => Object.fromEntries(FEAT.map(k =>
+            [k, clamp(Number.isFinite(+src?.[k]) ? +src[k] : 1, C.mMin, C.mMax)]));
+          const normPen = v => clamp(Number.isFinite(+v) ? +v : 1, C.penMin, C.penMax);
+          const roundM = m => Object.fromEntries(FEAT.map(k => [k, r3(m[k])]));
+
+          function freshWB(canWrite = false) {
+            const stats = { w: {}, l: {} };
+            for (const k of VKEYS) { stats.w[k] = [0, 0, 0]; stats.l[k] = [0, 0, 0]; }
             return {
               canWrite,
-              risk: {
-                lossStreak: 0, sinceStreak: 0, sinceN: 0, sinceR: 0,
-                dayStart: new Date().setUTCHours(0, 0, 0, 0), dayR: 0,
-                pause: null, resumedAt: 0,
-              },
+              risk: { lossStreak: 0, dayR: 0, dayStart: utcDay() },
+              champion: { gen: 0, m: normM({}), penMul: 1, since: Date.now() },
+              challenger: null,
+              history: [],
+              varStats: stats,
               board: {
-                live: newCounter(),
-                all: newCounter(),
-                buckets: Object.fromEntries(BUCKETS.map(k => [k, newCounter()])),
-                strats: Object.fromEntries(Object.keys(STRATS).map(k => [k, newCounter()])),
+                all: cnt(), live: cnt(),
+                buckets: Object.fromEntries(BUCKETS.map(k => [k, cnt()])),
+                strats:  Object.fromEntries(Object.keys(STRATS).map(k => [k, cnt()])),
+                sides:   { long: cnt(), short: cnt() },
+                sk: {},                       // "strategy|side" → counter (feeds the learned term)
               },
-              learned: {},
+              recent: [],                     // compact resolved candidates (group-tagged)
+              open: [],                       // live + shadow candidates waiting for resolution
               cooldown: {},
-              open: [],
             };
           }
-          function bumpCounter(cnt, res, rVal) {
-            if (!cnt) return;
-            if (res === 'unfilled') { cnt.u = (cnt.u || 0) + 1; return; }
-            cnt.n = (cnt.n || 0) + 1;
-            cnt.r = +((cnt.r || 0) + rVal).toFixed(3);
-            if (rVal > 0) cnt.p = (cnt.p || 0) + 1;
-            if (res === 'win') cnt.w = (cnt.w || 0) + 1;
-            else if (res === 'loss') cnt.l = (cnt.l || 0) + 1;
-            else cnt.t = (cnt.t || 0) + 1;
-          }
-          function absorbTrade(wb, t) {
+
+          // Absorb one resolved trade into counters, variable stats and the recent window.
+          function absorb(wb, t) {
             if (!t || !t.result) return;
-            const rVal = Number.isFinite(t.r) ? t.r : 0;
-            bumpCounter(wb.board.all, t.result, rVal);
-            if (t.live) bumpCounter(wb.board.live, t.result, rVal);
-            bumpCounter(wb.board.buckets[bucketOf(t.score ?? 0)], t.result, rVal);
-            if (t.strategy && wb.board.strats[t.strategy]) {
-              bumpCounter(wb.board.strats[t.strategy], t.result, rVal);
-            }
+            const rv = Number.isFinite(t.r) ? t.r : 0;
+            addRes(wb.board.all, t.result, rv);
+            if (t.live) addRes(wb.board.live, t.result, rv);
+            addRes(wb.board.buckets[bucketOf(t.score ?? 0)], t.result, rv);
+            if (wb.board.strats[t.strategy]) addRes(wb.board.strats[t.strategy], t.result, rv);
+            if (wb.board.sides[t.side]) addRes(wb.board.sides[t.side], t.result, rv);
             if (t.live && t.result !== 'unfilled') {
-              wb.risk.lossStreak = rVal < 0 ? (wb.risk.lossStreak || 0) + 1 : 0;
-              if ((t.closedAt || 0) > (wb.risk.resumedAt || 0)) {
-                wb.risk.sinceN = (wb.risk.sinceN || 0) + 1;
-                wb.risk.sinceR = +((wb.risk.sinceR || 0) + rVal).toFixed(3);
-                wb.risk.sinceStreak = rVal < 0 ? (wb.risk.sinceStreak || 0) + 1 : 0;
-              }
-              const today = new Date().setUTCHours(0, 0, 0, 0);
+              wb.risk.lossStreak = rv < 0 ? wb.risk.lossStreak + 1 : 0;
+              const today = utcDay();
               if (wb.risk.dayStart !== today) { wb.risk.dayStart = today; wb.risk.dayR = 0; }
-              if ((t.at || t.opened_at || 0) >= today) {
-                wb.risk.dayR = +((wb.risk.dayR || 0) + rVal).toFixed(3);
-              }
+              if ((t.at || 0) >= today) wb.risk.dayR = +(wb.risk.dayR + rv).toFixed(3);
             }
-            if (t.result !== 'unfilled' && !t.flipped && t.strategy && t.side && (t.setup ?? 0.3) >= C.minSetup) {
-              const key = `${t.strategy}|${t.side}`;
-              const h = wb.learned[key] ||= { n: 0, r: 0, w: 0, l: 0, t: 0 };
-              if (h.n >= C.rollingMemN) {
-                const decay = (C.rollingMemN - 1) / h.n;
-                h.n = +(h.n * decay).toFixed(2);
-                h.r = +(h.r * decay).toFixed(3);
-                h.w = +(h.w * decay).toFixed(2);
-                h.l = +(h.l * decay).toFixed(2);
-                h.t = +(h.t * decay).toFixed(2);
-              }
-              h.n = +(h.n + 1).toFixed(2);
-              h.r = +(h.r + rVal).toFixed(3);
-              if (t.result === 'win') h.w = +(h.w + 1).toFixed(2);
-              else if (t.result === 'loss') h.l = +(h.l + 1).toFixed(2);
-              else h.t = +(h.t + 1).toFixed(2);
+            if (t.result === 'unfilled' || !t.strategy || !t.side) return;
+            const key = `${t.strategy}|${t.side}`;
+            const h = wb.board.sk[key] ||= cnt();
+            decayCnt(h, C.skMem);
+            addRes(h, t.result, rv);
+            if (Array.isArray(t.f) && t.f.length === FEAT.length && Array.isArray(t.x)) {
+              wb.recent.push({
+                g: t.g || 0, st: t.strategy, sd: t.side,
+                f: t.f, p: t.p ?? 0, l: t.l ?? 0, x: t.x,
+                res: t.result, r: rv, lv: t.live ? 1 : 0, sc: r1(t.score),
+              });
+              wb.recent = wb.recent.slice(-C.recentMax);
+              const vec = [...t.f, ...t.x];
+              const side = t.result === 'win' ? 'w' : 'l';
+              VKEYS.forEach((k, i) => addStat(wb.varStats[side][k], vec[i], C.varMem));
             }
           }
-          function serializeWhiteboard(wb) {
-            const mapLines = obj => {
-              const entries = Object.entries(obj || {});
-              if (!entries.length) return '{}';
-              return '{\n' + entries.map(([k, v]) => `    ${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(',\n') + '\n  }';
+
+          /* ───────────── champion / challenger learner ───────────── */
+          // Compact-record score under any config. Same formula as live scoring.
+          function cfgScore(cfg, r) {
+            let s = r.l - cfg.penMul * r.p;
+            for (let i = 0; i < FEAT.length; i++) s += W[FEAT[i]] * cfg.m[FEAT[i]] * r.f[i];
+            return s;
+          }
+          // Each run is a "group" of candidates. A config picks its top candidate per group.
+          function evalCfg(cfg, recs) {
+            const groups = new Map();
+            for (const r of recs) {
+              const a = groups.get(r.g);
+              a ? a.push(r) : groups.set(r.g, [r]);
+            }
+            let n = 0, w = 0, sumR = 0;
+            for (const grp of groups.values()) {
+              if (grp.length < 2) continue;
+              let pick = null, best = -Infinity;
+              for (const r of grp) {
+                const s = cfgScore(cfg, r);
+                if (s > best) { best = s; pick = r; }
+              }
+              n++;
+              if (pick.res === 'win') w++;
+              sumR += pick.r;
+            }
+            return { n, w, avgR: n ? sumR / n : 0, j: wilsonLB(w, n) };
+          }
+          function proposeChallenger(wb) {
+            const m = { ...wb.champion.m };
+            let penMul = wb.champion.penMul;
+            const d = {};
+            // Hypothesis step: move each weight in the direction its variable separates wins from losses.
+            for (const k of FEAT) {
+              const v = cohen(wb.varStats.w[k], wb.varStats.l[k]);
+              if (v === null) continue;
+              d[k] = r3(v);
+              m[k] = clamp(m[k] * Math.exp(C.stepD * clamp(v, -2, 2)), C.mMin, C.mMax);
+            }
+            // Exploration step: nudge two random weights so the search does not stall.
+            for (let i = 0; i < 2; i++) {
+              const k = FEAT[Math.floor(Math.random() * FEAT.length)];
+              m[k] = clamp(m[k] * Math.exp((Math.random() < 0.5 ? -1 : 1) * C.stepExplore), C.mMin, C.mMax);
+            }
+            if (Math.random() < 0.3) {
+              penMul = clamp(penMul * (Math.random() < 0.5 ? 0.8 : 1.25), C.penMin, C.penMax);
+            }
+            return {
+              m: roundM(m), penMul: r3(penMul), since: Date.now(),
+              basedOn: wb.champion.gen, d,
             };
-            const openSlice = (wb.open || []).slice(-C.maxOpenTotal);
-            const openLines = openSlice.map(o => `    ${JSON.stringify(o)}`);
-            const formatted = [
-              '{',
-              `  "version": "8.3-whiteboard",`,
-              `  "updatedAt": ${JSON.stringify(new Date().toISOString())},`,
-              `  "risk": ${JSON.stringify(wb.risk)},`,
-              `  "board": {`,
-              `    "live": ${JSON.stringify(wb.board.live)},`,
-              `    "all": ${JSON.stringify(wb.board.all)},`,
-              `    "buckets": ${mapLines(wb.board.buckets).replace(/\n  \}$/, '\n    }')},`,
-              `    "strats": ${mapLines(wb.board.strats).replace(/\n  \}$/, '\n    }')}`,
-              `  },`,
-              `  "learned": ${mapLines(wb.learned)},`,
-              `  "cooldown": ${JSON.stringify(wb.cooldown)},`,
-              `  "open": ${openLines.length ? '[\n' + openLines.join(',\n') + '\n  ]' : '[]'}`,
-              '}'
-            ].join('\n');
-            if (formatted.split('\n').length <= 2000) return formatted;
-            return JSON.stringify({
-              version: '8.3-whiteboard', updatedAt: new Date().toISOString(),
-              risk: wb.risk, board: wb.board, learned: wb.learned,
-              cooldown: wb.cooldown, open: openSlice,
-            });
+          }
+          function hypotheses(wb) {
+            return VKEYS.map(k => ({ k, d: cohen(wb.varStats.w[k], wb.varStats.l[k]) }))
+              .filter(x => x.d !== null).sort((a, b) => b.d - a.d);
+          }
+          const histEntry = (ev, gen, A, B) => ({
+            t: new Date().toISOString().slice(0, 16), ev, gen, n: B.n,
+            champ: { wr: +pct(A.w, A.n), j: r3(A.j), avgR: r3(A.avgR) },
+            chall: { wr: +pct(B.w, B.n), j: r3(B.j), avgR: r3(B.avgR) },
+          });
+          // Runs once per run. The challenger is judged only on groups created after it was proposed.
+          function evolve(wb) {
+            const notes = [];
+            const cur = wb.champion;
+            if (wb.challenger) {
+              const ch = wb.challenger;
+              const pool = wb.recent.filter(r => r.g >= ch.since);
+              const A = evalCfg(cur, pool), B = evalCfg(ch, pool);
+              notes.push(`forward test n=${B.n}/${C.evalMin} | champ WR=${pct(A.w, A.n)}% J=${r3(A.j)} avgR=${r3(A.avgR)} | ` +
+                `challenger WR=${pct(B.w, B.n)}% J=${r3(B.j)} avgR=${r3(B.avgR)}`);
+              if (B.n >= C.evalMin && B.j > A.j + C.promoteMargin && B.avgR >= A.avgR - C.avgRSlack) {
+                wb.champion = { gen: cur.gen + 1, m: ch.m, penMul: ch.penMul, since: Date.now() };
+                wb.history.push(histEntry('promoted', cur.gen + 1, A, B));
+                wb.challenger = null;
+                notes.push(`✅ challenger promoted → champion gen ${cur.gen + 1}`);
+              } else if (B.n >= C.evalMax) {
+                wb.history.push(histEntry('rejected', cur.gen + 1, A, B));
+                wb.challenger = null;
+                notes.push('❌ challenger rejected after forward test, champion kept');
+              }
+            }
+            if (!wb.challenger) {
+              wb.challenger = proposeChallenger(wb);
+              notes.push(`🧪 new challenger proposed from gen ${wb.champion.gen}`);
+            }
+            wb.history = wb.history.slice(-C.historyMax);
+            return notes;
+          }
+
+          /* ───────────── gist whiteboard (fixed-size) ───────────── */
+          function loadBoard(wb, b) {
+            if (!b) return;
+            if (b.all) wb.board.all = normCnt(b.all);
+            if (b.live) wb.board.live = normCnt(b.live);
+            for (const k of BUCKETS) if (b.buckets?.[k]) wb.board.buckets[k] = normCnt(b.buckets[k]);
+            for (const k of Object.keys(STRATS)) if (b.strats?.[k]) wb.board.strats[k] = normCnt(b.strats[k]);
+            for (const k of ['long', 'short']) if (b.sides?.[k]) wb.board.sides[k] = normCnt(b.sides[k]);
+            if (b.sk && typeof b.sk === 'object') {
+              for (const [k, v] of Object.entries(b.sk)) wb.board.sk[k] = normCnt(v);
+            }
+          }
+          function hydrate(raw) {
+            const wb = freshWB(true);
+            const ageOk = o => Date.now() - (o.at || o.opened_at || 0) < 6 * 3600 * 1000;
+            if (raw.risk) {
+              for (const k of ['lossStreak', 'dayR', 'dayStart']) {
+                if (Number.isFinite(+raw.risk[k])) wb.risk[k] = +raw.risk[k];
+              }
+            }
+            if (String(raw.version || '').startsWith('9.')) {
+              if (raw.champion) {
+                wb.champion.gen = Math.max(0, +raw.champion.gen || 0);
+                wb.champion.m = normM(raw.champion.m);
+                wb.champion.penMul = normPen(raw.champion.penMul);
+                wb.champion.since = +raw.champion.since || 0;
+              }
+              if (raw.challenger?.m) {
+                wb.challenger = {
+                  m: normM(raw.challenger.m), penMul: normPen(raw.challenger.penMul),
+                  since: +raw.challenger.since || 0, basedOn: +raw.challenger.basedOn || 0,
+                  d: raw.challenger.d || {},
+                };
+              }
+              if (Array.isArray(raw.history)) wb.history = raw.history.slice(-C.historyMax);
+              for (const k of VKEYS) {
+                const w = raw.varStats?.w?.[k], l = raw.varStats?.l?.[k];
+                if (Array.isArray(w) && w.length === 3) wb.varStats.w[k] = w.map(Number);
+                if (Array.isArray(l) && l.length === 3) wb.varStats.l[k] = l.map(Number);
+              }
+              loadBoard(wb, raw.board);
+              if (Array.isArray(raw.recent)) wb.recent = raw.recent.slice(-C.recentMax);
+              if (Array.isArray(raw.open)) wb.open = raw.open.filter(ageOk).slice(-C.maxOpenTotal);
+              if (raw.cooldown && typeof raw.cooldown === 'object') wb.cooldown = raw.cooldown;
+              return wb;
+            }
+            // V8 → V9 migration: keep counters and learned table, drop raw history.
+            loadBoard(wb, raw.board ? {
+              all: raw.board.all, live: raw.board.live,
+              buckets: raw.board.buckets, strats: raw.board.strats,
+            } : null);
+            if (raw.learned) for (const [k, v] of Object.entries(raw.learned)) wb.board.sk[k] = normCnt(v);
+            if (Array.isArray(raw.open)) wb.open = raw.open.filter(ageOk).slice(-C.maxOpenTotal);
+            if (Array.isArray(raw.closed)) {
+              const sorted = [...raw.closed].sort((a, b) => (a.closedAt || 0) - (b.closedAt || 0));
+              for (const t of sorted) absorb(wb, t);
+              log(`🧹 Migrated ${sorted.length} V8 closed trades into counters; raw history dropped`);
+            }
+            return wb;
           }
           async function loadState() {
             if (!GIST_TOKEN || !GIST_ID) {
               warn('GIST_TOKEN or GIST_ID not set — running with in-memory whiteboard');
-              return createWhiteboard(false);
+              return freshWB(false);
             }
             try {
               const r = await http(`https://api.github.com/gists/${GIST_ID}`, {
                 headers: { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' }
               });
               if (!r.ok) {
-                warn(`Gist read HTTP ${r.status} — running with in-memory whiteboard (skipping overwrite)`);
-                return createWhiteboard(false);
+                warn(`Gist read HTTP ${r.status} — in-memory whiteboard, overwrite skipped`);
+                return freshWB(false);
               }
               const gist = await r.json();
               const file = gist.files?.[STATE_FILE];
-              if (!file) return createWhiteboard(true);
+              if (!file) return freshWB(true);
+              // Truncated files (over the API limit) must be read from raw_url.
               const text = file.truncated && file.raw_url
                 ? await (await http(file.raw_url, {}, 12000)).text()
                 : (file.content || '{}');
-              const raw = JSON.parse(text);
-              const wb = createWhiteboard(true);
-              if (raw.risk) Object.assign(wb.risk, raw.risk);
-              wb.risk.pause = null; // FORCED: never pause, clear any old pause token
-              if (raw.board) {
-                if (raw.board.live) Object.assign(wb.board.live, raw.board.live);
-                if (raw.board.all) Object.assign(wb.board.all, raw.board.all);
-                for (const k of BUCKETS) if (raw.board.buckets?.[k]) Object.assign(wb.board.buckets[k], raw.board.buckets[k]);
-                for (const k of Object.keys(STRATS)) if (raw.board.strats?.[k]) Object.assign(wb.board.strats[k], raw.board.strats[k]);
-              }
-              if (raw.learned) wb.learned = raw.learned;
-              if (raw.cooldown) wb.cooldown = raw.cooldown;
-              if (Array.isArray(raw.open)) {
-                const maxAge = 6 * 3600 * 1000;
-                wb.open = raw.open
-                  .filter(o => Date.now() - (o.at || o.opened_at || 0) < maxAge)
-                  .slice(-C.maxOpenTotal);
-              }
-              if (Array.isArray(raw.closed) && raw.closed.length > 0) {
-                const sorted = [...raw.closed].sort((a, b) => (a.closedAt || 0) - (b.closedAt || 0));
-                for (const t of sorted) absorbTrade(wb, t);
-                log(`🧹 Whiteboard migration: learned from ${sorted.length} old trades & wiped raw history`);
-              }
-              const today = new Date().setUTCHours(0, 0, 0, 0);
-              if (wb.risk.dayStart !== today) { wb.risk.dayStart = today; wb.risk.dayR = 0; }
-              return wb;
+              return hydrate(JSON.parse(text));
             } catch (e) {
-              warn(`Gist load error (${e.message}) — running with in-memory whiteboard`);
-              return createWhiteboard(false);
+              warn(`Gist load error (${e.message}) — in-memory whiteboard, overwrite skipped`);
+              return freshWB(false);
             }
+          }
+          const tierList = [
+            { rec: C.recentMax, open: C.maxOpenTotal, cd: C.cooldownMax, hist: C.historyMax },
+            { rec: 150,        open: 12,             cd: 15,            hist: 3 },
+            { rec: 60,         open: 6,              cd: 10,            hist: 2 },
+            { rec: 0,          open: 0,              cd: 0,             hist: 0 },
+          ];
+          // Packs the whiteboard into at most MAX_BYTES. Shrinks the raw windows first;
+          // aggregates (counters, variable stats, champion) are always kept.
+          function packWB(wb) {
+            for (let i = 0; i < tierList.length; i++) {
+              const t = tierList[i];
+              const text = JSON.stringify({
+                version: '9.0-whiteboard',
+                updatedAt: new Date().toISOString(),
+                risk: wb.risk,
+                champion: wb.champion,
+                challenger: wb.challenger,
+                history: tail(wb.history, t.hist),
+                varStats: wb.varStats,
+                board: wb.board,
+                recent: tail(wb.recent, t.rec),
+                open: tail(wb.open, t.open),
+                cooldown: Object.fromEntries(tail(Object.entries(wb.cooldown), t.cd)),
+              });
+              const bytes = Buffer.byteLength(text, 'utf8');
+              if (bytes <= MAX_BYTES) return { text, bytes, tier: i };
+            }
+            return null;
           }
           async function saveState(wb) {
             if (!wb.canWrite || !GIST_TOKEN || !GIST_ID) return false;
             const now = Date.now();
-            const cdEntries = Object.entries(wb.cooldown || {})
+            wb.cooldown = Object.fromEntries(Object.entries(wb.cooldown)
               .filter(([, t]) => now - t <= 86400000)
               .sort((a, b) => b[1] - a[1])
-              .slice(0, 60);
-            wb.cooldown = Object.fromEntries(cdEntries);
-            const liveOpen = wb.open.filter(o => o.live);
-            const shadowOpen = wb.open.filter(o => !o.live).slice(-(C.maxOpenTotal - liveOpen.length));
-            wb.open = [...liveOpen, ...shadowOpen];
-            const content = serializeWhiteboard(wb);
-            const lines = content.split('\n').length;
+              .slice(0, C.cooldownMax));
+            const live = tail(wb.open.filter(o => o.live), C.maxOpenTotal);
+            const shadow = tail(wb.open.filter(o => !o.live), C.maxOpenTotal - live.length);
+            wb.open = [...live, ...shadow];
+            const packed = packWB(wb);
+            if (!packed) { warn(`Whiteboard cannot fit ${MAX_BYTES} bytes — write skipped`); return false; }
             try {
               const r = await http(`https://api.github.com/gists/${GIST_ID}`, {
                 method: 'PATCH',
                 headers: {
                   Authorization: `Bearer ${GIST_TOKEN}`,
                   Accept: 'application/vnd.github+json',
-                  'Content-Type': 'application/json'
+                  'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ files: { [STATE_FILE]: { content } } })
+                body: JSON.stringify({ files: { [STATE_FILE]: { content: packed.text } } }),
               }, 12000);
               if (!r.ok) {
                 const msg = (await r.text().catch(() => '')).slice(0, 160);
-                warn(`Whiteboard save HTTP ${r.status} (${msg}) — continuing without failing!`);
+                warn(`Whiteboard save HTTP ${r.status} (${msg}) — continuing`);
                 wb.canWrite = false;
                 return false;
               }
-              log(`📋 Whiteboard updated (${lines} lines, ${(content.length / 1024).toFixed(1)} KB)`);
+              log(`📋 Whiteboard saved: tier=${packed.tier} ${packed.bytes} bytes ` +
+                  `(${(100 * packed.bytes / MAX_BYTES).toFixed(1)}% of ${MAX_BYTES} budget)`);
               return true;
             } catch (e) {
-              warn(`Whiteboard save error (${e.message}) — continuing without failing`);
+              warn(`Whiteboard save error (${e.message}) — continuing`);
               return false;
             }
           }
+
+          /* ───────────── resolution of open candidates ───────────── */
           function simulate(o, bars) {
             const opened = o.at || o.opened_at;
             const dir = o.dir || (o.side === 'long' ? 1 : -1);
@@ -563,7 +765,7 @@ jobs:
             const done = (result, gross) => ({
               ...o, result,
               r: result === 'unfilled' ? 0 : +(gross - costR).toFixed(3),
-              closedAt: Date.now()
+              closedAt: Date.now(),
             });
             for (const b of bars) {
               if (b.t < opened) continue;
@@ -598,10 +800,12 @@ jobs:
               }));
             }
             resolvedNow.sort((a, b) => (a.closedAt || 0) - (b.closedAt || 0));
-            for (const t of resolvedNow) absorbTrade(wb, t);
+            for (const t of resolvedNow) absorb(wb, t);
             wb.open = still;
             return resolvedNow;
           }
+
+          /* ───────────── order building ───────────── */
           async function buildOrder(r, mult) {
             const no = why => { log(`  rejected ${r.symbol} ${r.side} ${r.strategy}: ${why}`); return null; };
             const [info, tick24] = await Promise.all([
@@ -637,6 +841,8 @@ jobs:
               accountRisk: C.equity > 0 ? +(qty * risk / C.equity * 100).toFixed(3) : null,
             };
           }
+
+          /* ───────────── Worker 2 verification ───────────── */
           async function fetchWorker2Open() {
             if (!WORKER_URL_2) return null;
             const endpoints = WORKER_URL_2.match(/\/(json|positions|pnl)$/)
@@ -662,7 +868,7 @@ jobs:
           async function checkWorker2Positions(ideas, maxWaitMs) {
             if (!WORKER_URL_2) { log('WORKER_URL_2 not set, skipping verification'); return true; }
             const targets = ideas.map(p => ({
-              full: p.symbol_full.toUpperCase(), base: p.symbol.toUpperCase(), side: p.side.toLowerCase()
+              full: p.symbol_full.toUpperCase(), base: p.symbol.toUpperCase(), side: p.side.toLowerCase(),
             }));
             log(`Checking Worker 2 (${WORKER_URL_2}) for ${maxWaitMs / 1000}s: ` +
               targets.map(t => `${t.full} (${t.side})`).join(', '));
@@ -689,6 +895,8 @@ jobs:
             }
             return false;
           }
+
+          /* ───────────── run_X re-dispatch ───────────── */
           async function triggerRunX(reason) {
             if (!C.enableRunX) { log(`run_X disabled (reason: ${reason})`); return false; }
             const tokens = [...new Set([GH_PAT, GIST_TOKEN, GH_TOKEN].filter(Boolean))];
@@ -700,7 +908,7 @@ jobs:
                   headers: {
                     Authorization: `Bearer ${tok}`,
                     Accept: 'application/vnd.github+json',
-                    'Content-Type': 'application/json'
+                    'Content-Type': 'application/json',
                   },
                   body: JSON.stringify({ event_type: 'run_X' }),
                 }, 10000);
@@ -710,19 +918,25 @@ jobs:
                 }
               } catch {}
             }
-            warn(`run_X dispatch rejected across available tokens`);
+            warn('run_X dispatch rejected across available tokens');
             return false;
           }
-          const record = (r, o, live) => {
+
+          /* ───────────── candidate records & payload ───────────── */
+          // g = group id (one per run). Candidates from the same run compete in the learner.
+          const record = (r, o, live, g) => {
             const entry = o?.entry ?? r.entry, stop = o?.stop ?? r.stop;
             return {
               id: crypto.randomUUID(), symbol: r.symbol, symbol_full: r.symbol,
               side: r.side, dir: r.dir, strategy: r.strategy,
               entry, stop, tp: o?.tp ?? entry + r.dir * C.rr * Math.abs(entry - stop),
               costR: +(C.cost / (o?.riskPct ?? r.riskPct)).toFixed(3),
-              score: +r.score.toFixed(1), setup: +r.setup.toFixed(2),
-              extreme: !!r.extreme, flipped: !!r.flipped,
-              life: LIFE[r.strategy], at: Date.now(), live,
+              score: r1(r.score), setup: rN(r.setup, 2), extreme: !!r.extreme, flipped: !!r.flipped,
+              life: LIFE[r.strategy], at: Date.now(), live: !!live, g,
+              f: FEAT.map(k => r3(r.features[k])),
+              p: r3(r.penRaw),
+              l: r3(r.learned),
+              x: XKEYS.map(k => r3(r.x[k])),
             };
           };
           function toIdea(r, o, rec, i, ts, liveBoard) {
@@ -793,41 +1007,59 @@ jobs:
               ],
             };
           }
+
           const fmtCounter = c => {
             if (!c || (!c.n && !c.u)) return 'no resolved trades yet';
-            const avgR = c.n ? (c.r / c.n).toFixed(2) : '0.00';
-            const prof = c.n ? (100 * (c.p ?? c.w) / c.n).toFixed(0) : '0';
-            return `filled=${c.n} win=${c.w} loss=${c.l} timeout=${c.t} unfilled=${c.u || 0} ` +
-              `profitable=${prof}% avgR=${avgR} totalR=${(c.r || 0).toFixed(2)}`;
+            const wr = c.n ? c.w / c.n : 0;
+            return `filled=${c.n} win=${c.w} loss=${c.l} timeout=${c.t} unfilled=${c.u} ` +
+              `WR=${(wr * 100).toFixed(1)}% wilsonLB=${(wilsonLB(c.w, c.n) * 100).toFixed(1)}% ` +
+              `avgR=${c.n ? (c.r / c.n).toFixed(2) : '0.00'} totalR=${c.r.toFixed(2)}`;
           };
           const describe = r => `${r.symbol} ${r.side.toUpperCase()} [${r.strategy}]${r.extreme ? '⚡' : ''} ` +
             `score=${r.score.toFixed(1)} setup=${r.setup.toFixed(2)} ctx=${r.context.toFixed(0)} ` +
             `pen=${r.penalty.toFixed(0)} lrn=${r.learned.toFixed(1)} stop=${r.riskPct.toFixed(2)}% room=${r.room.toFixed(1)}R`;
+
+          /* ───────────── main ───────────── */
           async function main() {
             group('Configuration');
-            log(`mode=LIVE (never pause) | minScore=${C.minScore} INFO-ONLY (extreme=${C.bestMinScore}) | ` +
-                `hedge=${C.enableHedge} | runX=${C.enableRunX} | checkPos=${C.checkPositions}`);
+            log(`mode=LIVE | trading=${C.tradingEnabled ? 'ENABLED' : 'DISABLED (learning only)'} | ` +
+                `minScore=${C.minScore} | hedge=${C.enableHedge} | runX=${C.enableRunX} | checkPos=${C.checkPositions}`);
             log(`sizing=${C.equity > 0 ? `equity $${C.equity} (${C.riskPct}% risk)` : `fixed $${C.notionalUsd}`} | ` +
-                `maxNotional=$${C.maxNotional} | topN=${C.topN} | maxOpen=IGNORED`);
+                `maxNotional=$${C.maxNotional} | topN=${C.topN}`);
             log(`symbolFilter (${C.symbolMode}): ${[...SYMBOL_SET].join(', ')}`);
+            log(`whiteboard budget: ${MAX_BYTES} bytes (1/3 of ${GIST_READ_LIMIT})`);
             endGroup();
+
             group('Whiteboard state & resolved trades');
             const st = await loadState();
-            st.risk.pause = null; // FORCED: never pause
             const fresh = await resolveOpen(st);
-            log(`Resolved & absorbed this run: ${fresh.length} | currently open=${st.open.length} (live=${st.open.filter(o => o.live).length})`);
+            log(`Resolved & absorbed: ${fresh.length} | open=${st.open.length} ` +
+                `(live=${st.open.filter(o => o.live).length}) | recent=${st.recent.length}`);
             for (const t of fresh)
               log(`  ${t.live ? 'LIVE  ' : 'shadow'} ${t.symbol} ${t.side} ${t.strategy} score=${t.score} ${t.result} R=${t.r}`);
             endGroup();
+
+            group('Learner: champion / challenger');
+            const notes = evolve(st);
+            log(`champion gen=${st.champion.gen} penMul=${st.champion.penMul} ` +
+                `m: ${FEAT.map(k => `${k}=${st.champion.m[k].toFixed(2)}`).join(' ')}`);
+            notes.forEach(n => log(n));
+            const hyp = hypotheses(st);
+            if (hyp.length) {
+              log(`hypotheses, best separators: ${hyp.slice(0, 3).map(x => `${x.k}(${x.d.toFixed(2)})`).join(' ')}`);
+              log(`hypotheses, weakest/inverse:  ${hyp.slice(-3).reverse().map(x => `${x.k}(${x.d.toFixed(2)})`).join(' ')}`);
+            }
+            endGroup();
+
             group('Whiteboard performance summary');
             log(`LIVE: ${fmtCounter(st.board.live)}`);
             log(`ALL:  ${fmtCounter(st.board.all)}`);
             for (const k of BUCKETS) log(`score ${k}: ${fmtCounter(st.board.buckets[k])}`);
             for (const k of Object.keys(STRATS)) log(`${k}: ${fmtCounter(st.board.strats[k])}`);
+            for (const k of ['long', 'short']) log(`side ${k}: ${fmtCounter(st.board.sides[k])}`);
+            log(`Risk (info): lossStreak=${st.risk.lossStreak} todayR=${st.risk.dayR.toFixed(2)}`);
             endGroup();
-            // ── REMOVED: pause creation, resume_ack check, daily-loss block ──
-            // Risk counters above are kept for learning/logging only. They NEVER block a trade.
-            log(`Risk (info only, never blocks): lossStreak=${st.risk.lossStreak} todayR=${st.risk.dayR.toFixed(2)} paused=never`);
+
             group('Market scan');
             const tickers = await bybit('/v5/market/tickers?category=linear');
             if (!tickers?.list)
@@ -839,23 +1071,27 @@ jobs:
               .filter(x => +x.lastPrice > 0 && +x.turnover24h >= C.minTurnover)
               .sort((a, b) => +b.turnover24h - +a.turnover24h)
               .slice(0, C.universe);
-            const universe = pool; // REMOVED: live-open + cooldown filter (never pause on those)
             const btcBars = await klines('BTCUSDT', 5, 10);
             const btc = btcBars?.length >= 4 ? (btcBars.at(-1).c / btcBars.at(-4).c - 1) * 100 : null;
-            log(`Universe=${pool.length} | scanning=${universe.length} | BTC 15m=${btc === null ? 'n/a' : btc.toFixed(2) + '%'}`);
+            log(`Universe=${pool.length} | BTC 15m=${btc === null ? 'n/a' : btc.toFixed(2) + '%'}`);
+
+            const g = Date.now();                       // group id for this run's candidates
+            const ctx = { cfg: st.champion, sk: st.board.sk };
             const ranked = [];
-            for (let i = 0; i < universe.length; i += 8) {
-              const batch = await Promise.all(universe.slice(i, i + 8)
-                .map(u => analyze(u, btc, bin, st.learned).catch(() => { bump('coin: error'); return []; })));
+            for (let i = 0; i < pool.length; i += 8) {
+              const batch = await Promise.all(pool.slice(i, i + 8)
+                .map(u => analyze(u, btc, bin, ctx).catch(() => { bump('coin: error'); return []; })));
               ranked.push(...batch.flat());
               await sleep(200);
             }
             endGroup();
+
             group('Data health and skips');
             for (const n of Object.values(net))
               log(`Bybit ${n.name}: ok=${n.ok} fail=${n.fail}${n.err ? ` lastError="${n.err}"` : ''}`);
             for (const [k, v] of Object.entries(skip).sort((a, b) => b[1] - a[1])) log(`${k}: ${v}`);
             endGroup();
+
             ranked.sort((a, b) => b.score - a.score);
             const bestPerSym = new Map();
             const sidePerSym = new Map();
@@ -865,12 +1101,11 @@ jobs:
               if (!sides[r.side] || r.score > sides[r.side].score) sides[r.side] = r;
               sidePerSym.set(r.symbol, sides);
             }
-            // ── REMOVED: MIN_SCORE gate. Always qualifies best available. ──
-            const qualifies = () => true;
             const qualified = [...bestPerSym.values()]
               .sort((a, b) => (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
-            log(`Scored=${ranked.length} (${bestPerSym.size} symbols) | candidates=${qualified.length} (score gate OFF)`);
+            log(`Scored=${ranked.length} (${bestPerSym.size} symbols) | candidates=${qualified.length}`);
             [...bestPerSym.values()].slice(0, 10).forEach((r, i) => log(`#${i + 1} ${describe(r)}`));
+
             const seen = new Set(st.open.map(o => o.symbol || o.symbol_full));
             const addShadows = () => {
               const add = (list, max) => {
@@ -878,31 +1113,33 @@ jobs:
                 for (const r of list) {
                   if (n >= max || st.open.length >= C.maxOpenTotal) break;
                   if (seen.has(r.symbol)) continue;
-                  seen.add(r.symbol); st.open.push(record(r, null, false)); n++;
+                  seen.add(r.symbol);
+                  st.open.push(record(r, null, false, g));
+                  n++;
                 }
               };
               add(ranked, C.shadowTop);
-              add(ranked.map(r => [Math.random(), r]).sort((a, b) => a[0] - b[0]).map(x => x[1]), C.shadowRandom);
+              add(shuffle(ranked), C.shadowRandom);
             };
-            // ── REMOVED: maxOpenLive / Worker2 slot cap, dry_run, paused, daily_loss_limit ──
-            const slots = C.topN;
-            let blocked = qualified.length === 0 ? 'none' : null;
+
+            let blocked = null;
+            if (!C.tradingEnabled) blocked = 'trading disabled (TRADING_ENABLED=false)';
+            else if (qualified.length === 0) blocked = 'none';
             const picks = [];
             if (!blocked) {
-              const mult = 1; // REMOVED: loss-streak sizing reduction
               const used = new Set();
               for (const r of qualified.slice(0, 12)) {
-                if (used.size >= slots) break;
+                if (used.size >= C.topN) break;
                 if (used.has(r.symbol)) continue;
-                const o = await buildOrder(r, mult);
+                const o = await buildOrder(r, 1);
                 if (!o) continue;
                 used.add(r.symbol);
                 picks.push({ r, o });
                 if (C.enableHedge) {
                   const oppSide = r.side === 'long' ? 'short' : 'long';
                   const opp = sidePerSym.get(r.symbol)?.[oppSide];
-                  if (opp && qualifies(opp)) {
-                    const ho = await buildOrder(opp, mult);
+                  if (opp) {
+                    const ho = await buildOrder(opp, 1);
                     if (ho) picks.push({ r: opp, o: ho });
                   }
                 }
@@ -912,11 +1149,12 @@ jobs:
             if (blocked) {
               addShadows();
               await saveState(st);
-              log(`No live order sent: ${blocked} (no scored data / all rejected — will retry in 5s)`);
+              log(`No live order sent: ${blocked} (shadows recorded for learning)`);
               return blocked;
             }
+
             const ts = Date.now();
-            const recs = picks.map(({ r, o }) => record(r, o, true));
+            const recs = picks.map(({ r, o }) => record(r, o, true, g));
             for (const rec of recs) {
               st.open.push(rec);
               seen.add(rec.symbol);
@@ -924,6 +1162,7 @@ jobs:
             }
             addShadows();
             await saveState(st);
+
             const lb = st.board.live;
             const ideas = picks.map(({ r, o }, i) => toIdea(r, o, recs[i], i, ts, lb));
             const payload = {
@@ -946,6 +1185,7 @@ jobs:
                   wr_pct: lb.n ? +(100 * lb.w / lb.n).toFixed(1) : 0,
                   avg_r: lb.n ? +(lb.r / lb.n).toFixed(2) : 0,
                 },
+                champion_gen: st.champion.gen,
                 ideas_count: ideas.length,
               },
               top_n: ideas.length,
@@ -954,9 +1194,10 @@ jobs:
             log(`📤 Pushing ${ideas.length} idea(s): ${ideas.map(i =>
               `${i.symbol} ${i.side.toUpperCase()} [${i.strategy}]${i.best_entry_extreme ? '⚡' : ''} ` +
               `score=${i.confidence} entry=${i.entry_limit} sl=${i.sl_abs} tp=${i.tp_abs} $${i.notional_usd}`).join(' | ')}`);
+
             const post = url => http(url, {
               method: 'POST', body: JSON.stringify(payload),
-              headers: { 'Content-Type': 'application/json', ...auth() }
+              headers: { 'Content-Type': 'application/json', ...auth() },
             }, 12000);
             let resp;
             try {
@@ -975,12 +1216,13 @@ jobs:
             }
             if (!resp.ok) return 'push_unknown';
             if (PUSH_URL_V2) await post(PUSH_URL_V2).catch(() => {});
+
             if (C.checkPositions && WORKER_URL_2) {
               const ok = await checkWorker2Positions(ideas, C.checkWaitMs);
               if (ok) {
-                log('🎉 Worker 2 confirmed live position(s) opened!');
+                log('🎉 Worker 2 confirmed live position(s) opened');
               } else {
-                log('❌ Worker 2 did NOT open position within window — releasing live slot & re-dispatching');
+                log('❌ Worker 2 did NOT open position within window — live flag released');
                 const ids = new Set(recs.map(r => r.id));
                 for (const o of st.open) if (ids.has(o.id)) o.live = false;
                 await saveState(st);
@@ -988,17 +1230,16 @@ jobs:
             }
             return 'pushed';
           }
+
           try {
             const outcome = await main();
             log(`🏁 Outcome: ${outcome}`);
-            // ── ALWAYS re-trigger in 5s, regardless of outcome. No pause. ──
             const delay = 5000;
             log(`⏳ Waiting ${Math.round(delay / 1000)}s before next run_X...`);
             await sleep(delay);
             await triggerRunX(`loop_${outcome}`);
           } catch (e) {
             log('❌ ERROR:', e.stack || e.message);
-            // Still try to keep the loop alive on error handled by next dispatch / fallback below
             process.exitCode = 1;
           }
           })();
